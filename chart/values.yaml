@@ -42,6 +42,8 @@ config:
     device_id: null
     ha_discovery: false
     discovery_prefix: homeassistant
+    # MQTT /set command topics and HA control entities. Off by default.
+    accept_writes: false
 
 # MQTT credentials: prefer existingSecret, or set username/password here
 # (creates a Secret). Env vars MQTT_USERNAME / MQTT_PASSWORD override YAML.

@@ -44,7 +44,9 @@ When `accept_writes` is true, the service also polls every
 `access: write` register (same interval) so control state topics stay
 current, subscribes to `topic_prefix/<key>/set`, and applies payloads via
 Modbus write before each poll (payloads coerce like the client CLI:
-`true`/`false` → bool, otherwise int, float, or string). With both
+`true`/`false` → bool, otherwise int, float, or string). Each write
+publishes a result on `topic_prefix/set/response` (`Saved` or
+`Error: …`), including verify failures from the Modbus client. With both
 `ha_discovery` and `accept_writes` enabled (and `device_id` set), writable
 keys are also discovered as Home Assistant controls: `binary: true` →
 `switch`, `options` → `select`, `time`/`datetime` → `text` (with a fixed

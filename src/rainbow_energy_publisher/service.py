@@ -83,6 +83,8 @@ def run_service(
         sleep=sleep,
         iterations=iterations,
         command_queue=command_queue,
+        mqtt_client=mqtt_client,
+        topic_prefix=topic_prefix,
     )
 
 
@@ -199,15 +201,27 @@ def _run_poll_loop(
     sleep: Callable[[float], None],
     iterations: int | None,
     command_queue: CommandQueue | None,
+    mqtt_client: MqttClient | None = None,
+    topic_prefix: str | None = None,
 ) -> None:
     """Run the client poll loop until interrupted or iterations complete."""
 
     def sleep_between_polls(seconds: float) -> None:
         sleep(seconds)
-        _apply_pending_writes(client, command_queue)
+        _apply_pending_writes(
+            client,
+            command_queue,
+            mqtt_client=mqtt_client,
+            topic_prefix=topic_prefix,
+        )
 
     try:
-        _apply_pending_writes(client, command_queue)
+        _apply_pending_writes(
+            client,
+            command_queue,
+            mqtt_client=mqtt_client,
+            topic_prefix=topic_prefix,
+        )
         for measurements in client.run(
             interval=interval,
             sleep=sleep_between_polls if command_queue is not None else sleep,
@@ -223,17 +237,43 @@ def _run_poll_loop(
 def _apply_pending_writes(
     client: Client,
     command_queue: CommandQueue | None,
+    *,
+    mqtt_client: MqttClient | None = None,
+    topic_prefix: str | None = None,
 ) -> None:
-    """Drain queued MQTT commands and write them through the Modbus client."""
+    """Drain queued MQTT commands and write them one key at a time."""
     if command_queue is None:
         return
     pending = command_queue.drain()
     if not pending:
         return
+    for key, value in pending.items():
+        try:
+            client.write({key: value})
+        except ClientError as error:
+            logger.error("write failed: %s", error, exc_info=error)
+            _publish_write_response(
+                mqtt_client,
+                topic_prefix,
+                f"Error: {error}",
+            )
+        else:
+            _publish_write_response(mqtt_client, topic_prefix, "Saved")
+
+
+def _publish_write_response(
+    mqtt_client: MqttClient | None,
+    topic_prefix: str | None,
+    payload: str,
+) -> None:
+    """Publish a Saved/Error payload for the latest MQTT write command."""
+    if mqtt_client is None or not topic_prefix:
+        return
+    topic = f"{topic_prefix.rstrip('/')}/set/response"
     try:
-        client.write(pending)
-    except ClientError as error:
-        logger.error("write failed: %s", error, exc_info=error)
+        mqtt_client.publish(topic, payload, retain=False)
+    except OSError as error:
+        logger.error("write response publish failed: %s", error, exc_info=error)
 
 
 def _on_poll_error(error: ClientError) -> None:

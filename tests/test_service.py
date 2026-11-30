@@ -12,7 +12,11 @@ from rainbow_energy_modbus_client.reader import (
 
 from rainbow_energy_publisher.cli import main
 from rainbow_energy_publisher.publisher import MeasurementPublisher
-from rainbow_energy_publisher.service import configure_logging, run_service
+from rainbow_energy_publisher.service import (
+    _publish_write_response,
+    configure_logging,
+    run_service,
+)
 
 
 class FakeReader:
@@ -148,6 +152,7 @@ def test_run_service_writes_queued_mqtt_commands_before_poll():
     """When mqtt.accept_writes is on, drain /set topics via Client.write before polls."""
     reader = FakeReader(values=(85,))
     subscribed: list[str] = []
+    published: list[tuple[str, str]] = []
 
     class FakeMqtt:
         def subscribe(self, topic: str, callback) -> None:
@@ -155,7 +160,7 @@ def test_run_service_writes_queued_mqtt_commands_before_poll():
             callback("rainbow/energy/export_limit/set", "42")
 
         def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
-            return None
+            published.append((topic, payload))
 
         def close(self) -> None:
             return None
@@ -178,6 +183,7 @@ def test_run_service_writes_queued_mqtt_commands_before_poll():
     assert reader.writes == [(200, (42,))]
     assert reader.reads == 2
     assert sleeps == [0.5]
+    assert published == [("rainbow/energy/set/response", "Saved")]
 
 
 def test_run_service_skips_command_subscribe_when_disabled():
@@ -230,9 +236,14 @@ def test_run_service_continues_when_command_write_fails(caplog):
         ) -> None:
             raise RegisterWriteError("write failed")
 
+    published: list[tuple[str, str]] = []
+
     class FakeMqtt:
         def subscribe(self, topic: str, callback) -> None:
             callback("rainbow/energy/export_limit/set", "42")
+
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
 
     reader = BoomWriter(values=(85,))
 
@@ -251,6 +262,41 @@ def test_run_service_continues_when_command_write_fails(caplog):
 
     assert "write failed" in caplog.text
     assert reader.reads == 1
+    assert len(published) == 1
+    assert published[0][0] == "rainbow/energy/set/response"
+    assert published[0][1].startswith("Error:")
+
+
+def test_run_service_logs_when_write_response_publish_fails(caplog):
+    """Keep polling when the Saved/Error response cannot be published."""
+
+    class BoomPublishMqtt:
+        def subscribe(self, topic: str, callback) -> None:
+            callback("rainbow/energy/export_limit/set", "42")
+
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            raise OSError("broker down")
+
+    with caplog.at_level(logging.ERROR):
+        run_service(
+            reader=FakeReader(values=(85,)),
+            profile=_profile_with_write(),
+            keys=("battery_soc",),
+            interval=0.5,
+            sleep=lambda _seconds: None,
+            iterations=1,
+            accept_writes=True,
+            mqtt_client=BoomPublishMqtt(),
+            topic_prefix="rainbow/energy",
+        )
+
+    assert "write response publish failed" in caplog.text
+
+
+def test_publish_write_response_skips_without_mqtt():
+    """Do nothing when the write-response helpers lack a broker or prefix."""
+    _publish_write_response(None, "rainbow/energy", "Saved")
+    _publish_write_response(object(), None, "Saved")  # type: ignore[arg-type]
 
 
 def test_run_service_expands_all_keys_to_readable_registers(caplog):

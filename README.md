@@ -144,6 +144,7 @@ config:
   mqtt:
     host: mqtt.example
     topic_prefix: rainbow/energy
+    # accept_writes: true   # opt-in; default false in the chart
 mqtt:
   existingSecret: publisher-mqtt
 ```

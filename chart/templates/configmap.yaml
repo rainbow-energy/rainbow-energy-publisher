@@ -41,6 +41,7 @@ data:
       retain: {{ .Values.config.mqtt.retain }}
       ha_discovery: {{ .Values.config.mqtt.ha_discovery }}
       discovery_prefix: {{ .Values.config.mqtt.discovery_prefix | quote }}
+      accept_writes: {{ .Values.config.mqtt.accept_writes }}
       {{- with .Values.config.mqtt.username }}
       username: {{ . | quote }}
       {{- end }}

@@ -27,14 +27,15 @@ class FakeReader:
         self.values = values
         self.reads = 0
         self.writes: list[tuple[int, tuple[int, ...]]] = []
+        self.memory: dict[int, int] = {}
 
     def read_holding_registers(self, start_address: int, count: int) -> RegisterData:
-        """Return canned holding-register values."""
+        """Return holding-register values, preferring words from prior writes."""
         self.reads += 1
         return RegisterData(
             device_id=1,
             start_address=start_address,
-            values=self._values_for_count(count),
+            values=self._values_for_range(start_address, count),
         )
 
     def read_input_registers(self, start_address: int, count: int) -> RegisterData:
@@ -53,11 +54,22 @@ class FakeReader:
         fill = self.values[-1] if self.values else 0
         return self.values + (fill,) * (count - len(self.values))
 
+    def _values_for_range(self, start_address: int, count: int) -> tuple[int, ...]:
+        """Merge write memory over canned values for a holding-register range."""
+        base = self._values_for_count(count)
+        return tuple(
+            self.memory.get(start_address + offset, base[offset])
+            for offset in range(count)
+        )
+
     def write_holding_registers(
         self, start_address: int, values: tuple[int, ...]
     ) -> None:
-        """Record holding-register writes."""
-        self.writes.append((start_address, tuple(values)))
+        """Record holding-register writes and remember words for verify."""
+        words = tuple(values)
+        self.writes.append((start_address, words))
+        for offset, word in enumerate(words):
+            self.memory[start_address + offset] = word
 
 
 def _profile() -> DeviceProfile:
@@ -181,7 +193,8 @@ def test_run_service_writes_queued_mqtt_commands_before_poll():
 
     assert subscribed == ["rainbow/energy/+/set"]
     assert reader.writes == [(200, (42,))]
-    assert reader.reads == 2
+    # Two poll batches plus one read-back for Client.write verify.
+    assert reader.reads == 3
     assert sleeps == [0.5]
     assert published == [("rainbow/energy/set/response", "Saved")]
 

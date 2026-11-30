@@ -419,6 +419,43 @@ def test_run_service_publishes_discovery_once_at_start():
     ]
 
 
+def test_run_service_republishes_discovery_on_mqtt_reconnect():
+    """Republish HA discovery when the MQTT client reports reconnect."""
+    published: list[str] = []
+    hooks: list = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append(topic)
+
+        def on_connect(self, hook) -> None:
+            hooks.append(hook)
+
+    mqtt = FakeMqtt()
+    run_service(
+        reader=FakeReader(values=(85,)),
+        profile=_profile(),
+        keys=("battery_soc",),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        publisher=MeasurementPublisher(
+            client=mqtt,
+            topic_prefix="rainbow/energy",
+            device_id="inverter-1",
+            ha_discovery=True,
+        ),
+        mqtt_client=mqtt,
+        topic_prefix="rainbow/energy",
+    )
+
+    discovery_topic = "homeassistant/sensor/inverter-1/battery_soc/config"
+    assert published.count(discovery_topic) == 1
+    assert len(hooks) == 1
+    hooks[0]()
+    assert published.count(discovery_topic) == 2
+
+
 def test_run_service_publishes_control_discovery_when_accept_writes():
     """Publish switch/number/select discovery when ha_discovery and accept_writes."""
     published: list[str] = []

@@ -167,3 +167,80 @@ def test_mqtt_client_subscribe_registers_topic_callback(monkeypatch):
         ("rainbow/energy/grid_charge_enabled/set", "true"),
         ("rainbow/energy/grid_charge_enabled/set", "false"),
     ]
+
+
+def test_mqtt_client_resubscribes_on_reconnect(monkeypatch):
+    """Re-subscribe tracked topics when paho reports a (re)connect."""
+    subscribes: list[str] = []
+
+    class FakePaho:
+        def __init__(self, *args, **kwargs):
+            self.on_connect = None
+            self._handlers: dict[str, object] = {}
+
+        def reconnect_delay_set(self, min_delay=1, max_delay=120):
+            pass
+
+        def connect(self, host, port=1883, keepalive=60):
+            pass
+
+        def loop_start(self):
+            pass
+
+        def loop_stop(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def subscribe(self, topic, qos=0):
+            subscribes.append(topic)
+
+        def message_callback_add(self, topic, callback):
+            self._handlers[topic] = callback
+
+        def publish(self, topic, payload, retain=False):
+            pass
+
+    monkeypatch.setattr("rainbow_energy_publisher.mqtt.mqtt.Client", FakePaho)
+
+    client = connect_mqtt_client(host="mqtt.example", port=1883)
+    client.subscribe("rainbow/energy/+/set", lambda _topic, _payload: None)
+    assert subscribes == ["rainbow/energy/+/set"]
+
+    client._client.on_connect(client._client, None, None, 0)
+
+    assert subscribes == ["rainbow/energy/+/set", "rainbow/energy/+/set"]
+
+
+def test_mqtt_client_runs_on_connect_hooks_on_reconnect(monkeypatch):
+    """Invoke registered on_connect hooks after a reconnect."""
+    hooks: list[str] = []
+
+    class FakePaho:
+        def __init__(self, *args, **kwargs):
+            self.on_connect = None
+
+        def reconnect_delay_set(self, min_delay=1, max_delay=120):
+            pass
+
+        def connect(self, host, port=1883, keepalive=60):
+            pass
+
+        def loop_start(self):
+            pass
+
+        def subscribe(self, topic, qos=0):
+            pass
+
+        def message_callback_add(self, topic, callback):
+            pass
+
+    monkeypatch.setattr("rainbow_energy_publisher.mqtt.mqtt.Client", FakePaho)
+
+    client = connect_mqtt_client(host="mqtt.example", port=1883)
+    client.on_connect(lambda: hooks.append("discovery"))
+
+    client._client.on_connect(client._client, None, None, 0)
+
+    assert hooks == ["discovery"]

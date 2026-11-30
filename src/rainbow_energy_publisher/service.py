@@ -70,6 +70,18 @@ def run_service(
         mqtt_client=mqtt_client,
         topic_prefix=topic_prefix,
     )
+    if mqtt_client is not None:
+        register_on_connect = getattr(mqtt_client, "on_connect", None)
+        if callable(register_on_connect):
+            register_on_connect(
+                lambda: _publish_discovery_if_enabled(
+                    publisher,
+                    profile,
+                    resolved_keys,
+                    accept_writes=accept_writes,
+                )
+            )
+    # Initial publish; on_connect repeats this after broker reconnect.
     _publish_discovery_if_enabled(
         publisher,
         profile,

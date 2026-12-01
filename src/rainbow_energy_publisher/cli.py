@@ -132,6 +132,22 @@ def _build_publisher(
     )
 
 
+def _build_totals_publisher(
+    config: ServiceConfig,
+    mqtt_client: MqttClient,
+) -> MeasurementPublisher:
+    """Create a publisher for site-level aggregate totals."""
+    base = config.mqtt.topic_prefix.rstrip("/")
+    return MeasurementPublisher(
+        client=mqtt_client,
+        topic_prefix=f"{base}/total",
+        retain=config.mqtt.retain,
+        device_id="total",
+        discovery_prefix=config.mqtt.discovery_prefix,
+        ha_discovery=config.mqtt.ha_discovery,
+    )
+
+
 def _run_with_modbus(
     config: ServiceConfig,
     profile: DeviceProfile,
@@ -161,6 +177,7 @@ def _run_with_modbus(
             accept_writes=config.mqtt.accept_writes,
             mqtt_client=mqtt_client,
             inverters=bindings,
+            totals_publisher=_build_totals_publisher(config, mqtt_client),
         )
     except OSError as error:
         return _fail("modbus error", error)

@@ -263,7 +263,7 @@ wheels = [
 [[package]]
 name = "rainbow-energy-modbus-client"
 version = "0.1.0"
-source = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git#b50604c4fa4b7ae573ebc016bdf4dcabae08efcc" }
+source = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git#14869bfa20c378f1ab2953677a1fef4faf2ad3cb" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pymodbus", extra = ["serial"] },

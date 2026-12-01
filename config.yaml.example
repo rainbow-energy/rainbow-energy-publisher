@@ -36,7 +36,8 @@ mqtt:
   # port: 1883
   topic_prefix: rainbow
   # Topics are always topic_prefix/<device_id>/<key> (or topic_prefix/<id>/<key>
-  # when using inverters:). Required for the single-inverter form:
+  # when using inverters:). Profile registers with aggregate: sum|mean are also
+  # published under topic_prefix/total/<key>. Required for the single-inverter form:
   device_id: inverter_1
   # retain: true
   # ha_discovery: false

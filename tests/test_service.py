@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from rainbow_energy_modbus_client.decode import Measurement
 from rainbow_energy_modbus_client.profiles import DeviceProfile, ProfileError, RegisterDefinition
 from rainbow_energy_modbus_client.reader import (
     RegisterData,
@@ -16,11 +17,12 @@ from rainbow_energy_publisher.cli import main
 from rainbow_energy_publisher.publisher import MeasurementPublisher
 from rainbow_energy_publisher.service import (
     InverterBinding,
+    _collect_aggregate_values,
+    _publish_totals_discovery_if_enabled,
     _publish_write_response,
     configure_logging,
     run_service,
 )
-
 
 class FakeReader:
     """Return canned register values without Modbus hardware."""
@@ -215,6 +217,254 @@ def test_run_service_polls_each_inverter_under_its_topic_prefix():
     assert reader_two.reads == 1
     assert ("rainbow/inverter_1/battery_soc", "11.0") in published
     assert ("rainbow/inverter_2/battery_soc", "22.0") in published
+
+
+def test_run_service_publishes_aggregated_totals_across_inverters():
+    """Publish profile aggregate keys under totals topic_prefix after each cycle."""
+
+    class AddressReader(FakeReader):
+        def __init__(self, by_address: dict[int, int]) -> None:
+            super().__init__()
+            self.by_address = by_address
+
+        def read_holding_registers(self, start_address: int, count: int) -> RegisterData:
+            self.reads += 1
+            return RegisterData(
+                device_id=1,
+                start_address=start_address,
+                values=tuple(
+                    self.by_address[start_address + offset] for offset in range(count)
+                ),
+            )
+
+    reader_one = AddressReader({184: 40, 500: 100})
+    reader_two = AddressReader({184: 60, 500: 200})
+    published: list[tuple[str, str]] = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
+
+        def close(self) -> None:
+            return None
+
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="battery_soc",
+                name="Battery SOC",
+                address=184,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="%",
+                access="read",
+                count=1,
+                aggregate="mean",
+            ),
+            RegisterDefinition(
+                key="pv_power",
+                name="PV Power",
+                address=500,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+                aggregate="sum",
+            ),
+        ),
+    )
+    mqtt = FakeMqtt()
+    totals = MeasurementPublisher(
+        client=mqtt,
+        topic_prefix="rainbow/total",
+        device_id="total",
+    )
+    run_service(
+        profile=profile,
+        keys=("battery_soc", "pv_power"),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        totals_publisher=totals,
+        inverters=(
+            InverterBinding(
+                id="inverter_1",
+                reader=reader_one,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_1",
+                ),
+                topic_prefix="rainbow/inverter_1",
+            ),
+            InverterBinding(
+                id="inverter_2",
+                reader=reader_two,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_2",
+                ),
+                topic_prefix="rainbow/inverter_2",
+            ),
+        ),
+    )
+
+    assert ("rainbow/total/battery_soc", "50.0") in published
+    assert ("rainbow/total/pv_power", "300.0") in published
+
+
+def test_run_service_publishes_totals_discovery_when_enabled():
+    """Discover aggregate keys under the totals Home Assistant device."""
+    published: list[str] = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append(topic)
+
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="battery_soc",
+                name="Battery SOC",
+                address=184,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="%",
+                access="read",
+                count=1,
+                aggregate="mean",
+            ),
+        ),
+    )
+    mqtt = FakeMqtt()
+    run_service(
+        profile=profile,
+        keys=("battery_soc",),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        reader=FakeReader(values=(85,)),
+        publisher=MeasurementPublisher(
+            client=mqtt,
+            topic_prefix="rainbow/inverter_1",
+            device_id="inverter_1",
+            ha_discovery=True,
+        ),
+        totals_publisher=MeasurementPublisher(
+            client=mqtt,
+            topic_prefix="rainbow/total",
+            device_id="total",
+            ha_discovery=True,
+        ),
+    )
+
+    assert "homeassistant/sensor/total/battery_soc/config" in published
+
+
+def test_collect_aggregate_values_skips_non_numeric_readings():
+    """Ignore bool/string measurements when collecting site totals."""
+    register = RegisterDefinition(
+        key="mode",
+        name="Mode",
+        address=1,
+        function="holding",
+        data_type="uint16",
+        scale=1.0,
+        unit="",
+        access="read",
+        count=1,
+        aggregate="sum",
+    )
+    collected: dict[str, list[float]] = {}
+    _collect_aggregate_values(
+        (
+            Measurement(key="mode", name="Mode", value="auto", unit=""),
+            Measurement(key="mode", name="Mode", value=True, unit=""),
+            Measurement(key="missing", name="Missing", value=1.0, unit=""),
+        ),
+        {"mode": register},
+        collected,
+    )
+    assert collected == {}
+
+
+def test_publish_totals_discovery_skips_without_device_or_matching_keys():
+    """Skip totals discovery when device_id is unset or no aggregate keys match."""
+    published: list[str] = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append(topic)
+
+    profile = _profile()
+    _publish_totals_discovery_if_enabled(
+        MeasurementPublisher(
+            client=FakeMqtt(),
+            topic_prefix="rainbow/total",
+            ha_discovery=True,
+        ),
+        profile,
+        ("battery_soc",),
+    )
+    assert published == []
+
+    _publish_totals_discovery_if_enabled(
+        MeasurementPublisher(
+            client=FakeMqtt(),
+            topic_prefix="rainbow/total",
+            device_id="total",
+            ha_discovery=True,
+        ),
+        profile,
+        ("battery_soc",),
+    )
+    assert published == []
+
+
+def test_publish_totals_discovery_logs_publish_errors(caplog):
+    """Log and continue when totals discovery publish fails."""
+
+    class BoomMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            raise OSError("broker down")
+
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="battery_soc",
+                name="Battery SOC",
+                address=184,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="%",
+                access="read",
+                count=1,
+                aggregate="mean",
+            ),
+        ),
+    )
+    with caplog.at_level(logging.ERROR):
+        _publish_totals_discovery_if_enabled(
+            MeasurementPublisher(
+                client=BoomMqtt(),
+                topic_prefix="rainbow/total",
+                device_id="total",
+                ha_discovery=True,
+            ),
+            profile,
+            ("battery_soc",),
+        )
+    assert "totals discovery publish failed" in caplog.text
 
 
 def test_run_service_routes_writes_to_matching_inverter_only():
@@ -1141,6 +1391,9 @@ def test_main_runs_service_from_config(monkeypatch):
     assert ran["inverters"][0].publisher._retain is True
     assert ran["inverters"][0].publisher.ha_discovery is False
     assert ran["inverters"][0].publisher._device_id == "inverter_1"
+    assert ran["totals_publisher"] is not None
+    assert ran["totals_publisher"]._topic_prefix == "rainbow/total"
+    assert ran["totals_publisher"]._device_id == "total"
 
 
 def test_main_reports_config_errors(tmp_path, capsys):

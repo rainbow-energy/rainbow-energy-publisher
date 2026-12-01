@@ -11,7 +11,11 @@ from time import sleep as default_sleep
 from rainbow_energy_modbus_client import Client, ClientError
 from rainbow_energy_modbus_client.decode import Measurement
 from rainbow_energy_modbus_client.device import RegisterTransport
-from rainbow_energy_modbus_client.profiles import DeviceProfile
+from rainbow_energy_modbus_client.profiles import (
+    DeviceProfile,
+    RegisterDefinition,
+    registers_with_aggregate,
+)
 
 from rainbow_energy_publisher.commands import (
     CommandQueue,
@@ -76,6 +80,7 @@ def run_service(
     mqtt_client: MqttClient | None = None,
     topic_prefix: str | None = None,
     inverters: Sequence[InverterBinding] | None = None,
+    totals_publisher: MeasurementPublisher | None = None,
 ) -> None:
     """Poll measurements until interrupted or iterations complete."""
     configure_logging(log_level)
@@ -117,6 +122,11 @@ def run_service(
                 resolved_keys,
                 accept_writes=accept_writes,
             )
+        _publish_totals_discovery_if_enabled(
+            totals_publisher,
+            profile,
+            resolved_keys,
+        )
 
     if mqtt_client is not None:
         register_on_connect = getattr(mqtt_client, "on_connect", None)
@@ -132,6 +142,7 @@ def run_service(
         monotonic=monotonic,
         iterations=iterations,
         mqtt_client=mqtt_client,
+        totals_publisher=totals_publisher,
     )
 
 
@@ -274,6 +285,34 @@ def _partition_keys(
     return tuple(live), tuple(background)
 
 
+def _publish_totals_discovery_if_enabled(
+    publisher: MeasurementPublisher | None,
+    profile: DeviceProfile,
+    keys: Sequence[str],
+) -> None:
+    """Publish HA discovery for site-total aggregate registers."""
+    if publisher is None or not publisher.ha_discovery:
+        return
+    if publisher.device_id is None:
+        return
+    selected = set(keys)
+    registers = tuple(
+        register
+        for register in registers_with_aggregate(profile)
+        if register.key in selected
+    )
+    if not registers:
+        return
+    try:
+        publisher.publish_discovery(
+            registers,
+            manufacturer=profile.manufacturer,
+            model=profile.model,
+        )
+    except OSError as error:
+        logger.error("totals discovery publish failed: %s", error, exc_info=error)
+
+
 def _publish_discovery_if_enabled(
     publisher: MeasurementPublisher | None,
     profile: DeviceProfile,
@@ -327,10 +366,17 @@ def _run_poll_loop(
     monotonic: Callable[[], float],
     iterations: int | None,
     mqtt_client: MqttClient | None = None,
+    totals_publisher: MeasurementPublisher | None = None,
 ) -> None:
     """Poll each inverter live every interval; background on a slower cadence."""
+    registers_by_key = {register.key: register for register in profile.registers}
 
-    def poll_and_publish(runtime: _InverterRuntime, target: Client) -> None:
+    def poll_and_publish(
+        runtime: _InverterRuntime,
+        target: Client,
+        *,
+        collected: dict[str, list[float]] | None = None,
+    ) -> None:
         try:
             measurements = target.poll(on_error=_on_poll_error)
         except ClientError as error:
@@ -338,12 +384,15 @@ def _run_poll_loop(
             return
         _log_measurements(measurements, inverter_id=runtime.binding.id)
         _publish_measurements(runtime.binding.publisher, measurements)
+        if collected is not None:
+            _collect_aggregate_values(measurements, registers_by_key, collected)
 
     next_background = monotonic()
     completed = 0
     try:
         while True:
             background_due = monotonic() >= next_background
+            cycle_values: dict[str, list[float]] = {}
             for runtime in runtimes:
                 _apply_pending_writes(
                     runtime.client,
@@ -354,9 +403,22 @@ def _run_poll_loop(
                     mqtt_client=mqtt_client,
                     topic_prefix=runtime.binding.topic_prefix,
                 )
-                poll_and_publish(runtime, runtime.live_client)
+                poll_and_publish(
+                    runtime,
+                    runtime.live_client,
+                    collected=cycle_values,
+                )
                 if runtime.background_client is not None and background_due:
-                    poll_and_publish(runtime, runtime.background_client)
+                    poll_and_publish(
+                        runtime,
+                        runtime.background_client,
+                        collected=cycle_values,
+                    )
+            _publish_aggregated_totals(
+                totals_publisher,
+                registers_by_key,
+                cycle_values,
+            )
             if background_due:
                 next_background = monotonic() + background_interval
             completed += 1
@@ -365,6 +427,50 @@ def _run_poll_loop(
             sleep(interval)
     except KeyboardInterrupt:
         return
+
+
+def _collect_aggregate_values(
+    measurements: Sequence[Measurement],
+    registers_by_key: dict[str, RegisterDefinition],
+    collected: dict[str, list[float]],
+) -> None:
+    """Accumulate numeric values for registers that declare an aggregate mode."""
+    for measurement in measurements:
+        register = registers_by_key.get(measurement.key)
+        if register is None or register.aggregate is None:
+            continue
+        if isinstance(measurement.value, bool) or not isinstance(
+            measurement.value, (int, float)
+        ):
+            continue
+        collected.setdefault(measurement.key, []).append(float(measurement.value))
+
+
+def _publish_aggregated_totals(
+    publisher: MeasurementPublisher | None,
+    registers_by_key: dict[str, RegisterDefinition],
+    collected: dict[str, list[float]],
+) -> None:
+    """Publish site totals for collected aggregate keys."""
+    if publisher is None or not collected:
+        return
+    totals: list[Measurement] = []
+    for key, values in collected.items():
+        register = registers_by_key[key]
+        if register.aggregate == "mean":
+            value = sum(values) / len(values)
+        else:
+            value = sum(values)
+        totals.append(
+            Measurement(
+                key=key,
+                name=register.name,
+                value=value,
+                unit=register.unit,
+            )
+        )
+    if totals:
+        _publish_measurements(publisher, totals)
 
 
 def _apply_pending_writes(

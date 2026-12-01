@@ -37,7 +37,11 @@ on one USB/TCP multi-drop bus, omit `modbus.device_id` / `mqtt.device_id`
 and list units under `inverters:` (each `id` + `device_id`). Topics
 become `topic_prefix/<id>/<key>`, HA discovery uses each `id` as
 device id, and the process opens one shared Modbus client and polls
-units sequentially.
+units sequentially. Profile registers marked `aggregate: sum` or
+`aggregate: mean` are also published under `topic_prefix/total/<key>`
+after each poll cycle (sum or mean across the inverters in this
+process), including a single-inverter mirror. With `ha_discovery`,
+those keys appear on a Home Assistant device id `total`.
 
 Optional publish options: `retain` (default `true`), `device_id`
 (required for the single-inverter form), `ha_discovery` (default

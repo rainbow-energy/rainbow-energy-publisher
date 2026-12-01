@@ -3,6 +3,8 @@
 import logging
 from pathlib import Path
 
+import pytest
+
 from rainbow_energy_modbus_client.profiles import DeviceProfile, ProfileError, RegisterDefinition
 from rainbow_energy_modbus_client.reader import (
     RegisterData,
@@ -13,6 +15,7 @@ from rainbow_energy_modbus_client.reader import (
 from rainbow_energy_publisher.cli import main
 from rainbow_energy_publisher.publisher import MeasurementPublisher
 from rainbow_energy_publisher.service import (
+    InverterBinding,
     _publish_write_response,
     configure_logging,
     run_service,
@@ -141,6 +144,234 @@ def test_run_service_fetches_measurements_each_tick(caplog):
     assert "battery_soc=85.0 %" in caplog.text
 
 
+def test_run_service_rejects_empty_inverters_binding():
+    """Reject an empty inverters sequence."""
+    with pytest.raises(ValueError, match="inverters must not be empty"):
+        run_service(
+            profile=_profile(),
+            keys=("battery_soc",),
+            inverters=(),
+            interval=0.5,
+            sleep=lambda _seconds: None,
+            iterations=1,
+        )
+
+
+def test_run_service_requires_reader_or_inverters():
+    """Require either a classic reader or an inverters list."""
+    with pytest.raises(ValueError, match="reader or inverters is required"):
+        run_service(
+            profile=_profile(),
+            keys=("battery_soc",),
+            interval=0.5,
+            sleep=lambda _seconds: None,
+            iterations=1,
+        )
+
+
+def test_run_service_polls_each_inverter_under_its_topic_prefix():
+    """Poll multiple bindings sequentially and publish under distinct prefixes."""
+    reader_one = FakeReader(values=(11,))
+    reader_two = FakeReader(values=(22,))
+    published: list[tuple[str, str]] = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
+
+        def close(self) -> None:
+            return None
+
+    mqtt = FakeMqtt()
+    run_service(
+        profile=_profile(),
+        keys=("battery_soc",),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        inverters=(
+            InverterBinding(
+                id="inverter_1",
+                reader=reader_one,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_1",
+                ),
+                topic_prefix="rainbow/inverter_1",
+            ),
+            InverterBinding(
+                id="inverter_2",
+                reader=reader_two,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_2",
+                ),
+                topic_prefix="rainbow/inverter_2",
+            ),
+        ),
+    )
+
+    assert reader_one.reads == 1
+    assert reader_two.reads == 1
+    assert ("rainbow/inverter_1/battery_soc", "11.0") in published
+    assert ("rainbow/inverter_2/battery_soc", "22.0") in published
+
+
+def test_run_service_routes_writes_to_matching_inverter_only():
+    """MQTT /set under inverter_2 must write only that inverter's transport."""
+    reader_one = FakeReader(values=(85,))
+    reader_two = FakeReader(values=(85,))
+    published: list[tuple[str, str]] = []
+
+    class FakeMqtt:
+        def __init__(self) -> None:
+            self._callbacks: dict[str, object] = {}
+
+        def subscribe(self, topic: str, callback) -> None:
+            self._callbacks[topic] = callback
+
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
+
+        def close(self) -> None:
+            return None
+
+    mqtt = FakeMqtt()
+    # Subscribe happens during run_service setup; inject command after subscribe.
+    original_subscribe = mqtt.subscribe
+
+    def subscribe_and_command(topic: str, callback) -> None:
+        original_subscribe(topic, callback)
+        if topic == "rainbow/inverter_2/+/set":
+            callback("rainbow/inverter_2/export_limit/set", "42")
+
+    mqtt.subscribe = subscribe_and_command  # type: ignore[method-assign]
+
+    run_service(
+        profile=_profile_with_write(),
+        keys=("battery_soc",),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        accept_writes=True,
+        mqtt_client=mqtt,
+        inverters=(
+            InverterBinding(
+                id="inverter_1",
+                reader=reader_one,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_1",
+                ),
+                topic_prefix="rainbow/inverter_1",
+            ),
+            InverterBinding(
+                id="inverter_2",
+                reader=reader_two,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_2",
+                ),
+                topic_prefix="rainbow/inverter_2",
+            ),
+        ),
+    )
+
+    assert reader_one.writes == []
+    assert reader_two.writes == [(200, (42,))]
+    assert ("rainbow/inverter_2/set/response", "Saved") in published
+
+
+def test_run_service_polls_background_keys_on_slower_cadence(caplog):
+    """Poll live keys every interval; background keys only when due."""
+    reader = FakeReader(values=(85,))
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="battery_soc",
+                name="Battery SOC",
+                address=184,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="%",
+                access="read",
+                count=1,
+                poll_group="live",
+            ),
+            RegisterDefinition(
+                key="max_sell_power",
+                name="Max Sell Power",
+                address=245,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="W",
+                access="write",
+                count=1,
+                poll_group="background",
+            ),
+        ),
+    )
+    clock = {"now": 0.0}
+
+    with caplog.at_level(logging.INFO):
+        run_service(
+            reader=reader,
+            profile=profile,
+            keys=("battery_soc", "max_sell_power"),
+            interval=1.0,
+            background_interval=10.0,
+            sleep=lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
+            monotonic=lambda: clock["now"],
+            iterations=3,
+        )
+
+    # Live polled 3 times; background only on the first tick (then due at t=10).
+    assert reader.reads == 4
+    assert "battery_soc=85.0 %" in caplog.text
+    assert "max_sell_power=85.0 W" in caplog.text
+
+
+def test_run_service_treats_all_background_keys_as_live(caplog):
+    """When every key is background, poll them on the live interval."""
+    reader = FakeReader(values=(42,))
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="max_sell_power",
+                name="Max Sell Power",
+                address=245,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="W",
+                access="write",
+                count=1,
+                poll_group="background",
+            ),
+        ),
+    )
+
+    with caplog.at_level(logging.INFO):
+        run_service(
+            reader=reader,
+            profile=profile,
+            keys=("max_sell_power",),
+            interval=0.5,
+            background_interval=30.0,
+            sleep=lambda _seconds: None,
+            iterations=2,
+        )
+
+    assert reader.reads == 2
+    assert "max_sell_power=42.0 W" in caplog.text
+
+
 def test_run_service_polls_write_keys_when_accept_writes(caplog):
     """When accept_writes is on, also poll access:write registers for state."""
     reader = FakeReader(values=(85,))
@@ -193,10 +424,82 @@ def test_run_service_writes_queued_mqtt_commands_before_poll():
 
     assert subscribed == ["rainbow/energy/+/set"]
     assert reader.writes == [(200, (42,))]
-    # Two poll batches plus one read-back for Client.write verify.
-    assert reader.reads == 3
+    # Two poll batches plus one read-back for Client.write verify, plus one
+    # post-write state reread used to publish the updated value.
+    assert reader.reads == 4
     assert sleeps == [0.5]
     assert published == [("rainbow/energy/set/response", "Saved")]
+
+
+def test_run_service_publishes_state_after_successful_write():
+    """Reread and publish a key's state immediately after an MQTT write."""
+    reader = FakeReader(values=(85,))
+    published: list[tuple[str, str]] = []
+
+    class FakeMqtt:
+        def subscribe(self, topic: str, callback) -> None:
+            callback("rainbow/energy/export_limit/set", "42")
+
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
+
+        def close(self) -> None:
+            return None
+
+    mqtt = FakeMqtt()
+    run_service(
+        reader=reader,
+        profile=_profile_with_write(),
+        keys=("battery_soc",),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        accept_writes=True,
+        mqtt_client=mqtt,
+        topic_prefix="rainbow/energy",
+        publisher=MeasurementPublisher(client=mqtt, topic_prefix="rainbow/energy"),
+    )
+
+    assert ("rainbow/energy/export_limit", "42.0") in published
+    assert ("rainbow/energy/set/response", "Saved") in published
+
+
+def test_run_service_logs_when_post_write_refresh_fails(caplog):
+    """Keep running when the post-write state reread fails."""
+
+    class RefreshFailReader(FakeReader):
+        def read_holding_registers(self, start_address: int, count: int) -> RegisterData:
+            self.reads += 1
+            # First read is Client.write verify; second is post-write refresh.
+            if start_address == 200 and self.reads >= 2:
+                raise RegisterReadError("refresh unavailable")
+            return super().read_holding_registers(start_address, count)
+
+    class FakeMqtt:
+        def subscribe(self, topic: str, callback) -> None:
+            callback("rainbow/energy/export_limit/set", "42")
+
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    with caplog.at_level(logging.ERROR):
+        run_service(
+            reader=RefreshFailReader(values=(85,)),
+            profile=_profile_with_write(),
+            keys=("battery_soc",),
+            interval=0.5,
+            sleep=lambda _seconds: None,
+            iterations=1,
+            accept_writes=True,
+            mqtt_client=FakeMqtt(),
+            topic_prefix="rainbow/energy",
+        )
+
+    assert "poll failed" in caplog.text
+    assert "refresh unavailable" in caplog.text
 
 
 def test_run_service_skips_command_subscribe_when_disabled():
@@ -761,13 +1064,18 @@ def test_main_runs_service_from_config(monkeypatch):
     opened: dict = {}
     ran: dict = {}
     mqtt: dict = {}
+    shared: dict = {}
 
-    class FakeTransport:
-        def __enter__(self):
-            return FakeReader()
+    class FakePymodbusClient:
+        def __init__(self, **kwargs):
+            shared["kwargs"] = kwargs
 
-        def __exit__(self, *_args):
-            return None
+        def connect(self):
+            shared["connected"] = True
+            return True
+
+        def close(self):
+            shared["closed"] = True
 
     class FakeMqtt:
         def publish(self, topic, payload, *, retain=False):
@@ -777,8 +1085,8 @@ def test_main_runs_service_from_config(monkeypatch):
             mqtt["closed"] = True
 
     def fake_tcp(*, host, port=502, device_id=1, client=None):
-        opened.update(host=host, port=port, device_id=device_id)
-        return FakeTransport()
+        opened.update(host=host, port=port, device_id=device_id, client=client)
+        return FakeReader()
 
     def fake_connect_mqtt_client(**kwargs):
         mqtt["connect"] = kwargs
@@ -787,6 +1095,10 @@ def test_main_runs_service_from_config(monkeypatch):
     def fake_run_service(**kwargs):
         ran.update(kwargs)
 
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.ModbusTcpClient",
+        FakePymodbusClient,
+    )
     monkeypatch.setattr("rainbow_energy_publisher.cli.ModbusReader.tcp", fake_tcp)
     monkeypatch.setattr(
         "rainbow_energy_publisher.cli.connect_mqtt_client",
@@ -796,11 +1108,12 @@ def test_main_runs_service_from_config(monkeypatch):
 
     example = Path(__file__).resolve().parents[1] / "config.yaml.example"
     assert main(["--config", str(example)]) == 0
-    assert opened == {
-        "host": "modbus-gateway.example",
-        "port": 502,
-        "device_id": 1,
-    }
+    assert shared["connected"] is True
+    assert shared["closed"] is True
+    assert opened["host"] == "modbus-gateway.example"
+    assert opened["port"] == 502
+    assert opened["device_id"] == 1
+    assert opened["client"] is not None
     assert mqtt["connect"] == {
         "host": "mqtt.example",
         "port": 1883,
@@ -820,13 +1133,14 @@ def test_main_runs_service_from_config(monkeypatch):
     assert ran["log_level"] == "INFO"
     assert ran["all_keys"] is False
     assert ran["profile"].model == "SYNK-8K-SG05LP1"
-    assert ran["publisher"] is not None
-    assert ran["publisher"]._retain is True
-    assert ran["publisher"].ha_discovery is False
-    assert ran["publisher"]._device_id is None
     assert ran["accept_writes"] is False
     assert ran["mqtt_client"] is not None
-    assert ran["topic_prefix"] == "rainbow/energy"
+    assert len(ran["inverters"]) == 1
+    assert ran["inverters"][0].topic_prefix == "rainbow/inverter_1"
+    assert ran["inverters"][0].publisher is not None
+    assert ran["inverters"][0].publisher._retain is True
+    assert ran["inverters"][0].publisher.ha_discovery is False
+    assert ran["inverters"][0].publisher._device_id == "inverter_1"
 
 
 def test_main_reports_config_errors(tmp_path, capsys):
@@ -850,20 +1164,9 @@ modbus:
 mqtt:
   host: mqtt.example
   topic_prefix: rainbow/energy
+  device_id: inverter_1
 """,
         encoding="utf-8",
-    )
-
-    class FakeTransport:
-        def __enter__(self):
-            return FakeReader()
-
-        def __exit__(self, *_args):
-            return None
-
-    monkeypatch.setattr(
-        "rainbow_energy_publisher.cli.ModbusReader.tcp",
-        lambda **_kwargs: FakeTransport(),
     )
 
     def raise_connection_refused(**_kwargs):
@@ -892,16 +1195,17 @@ modbus:
 mqtt:
   host: mqtt.example
   topic_prefix: rainbow/energy
+  device_id: inverter_1
 """,
         encoding="utf-8",
     )
     mqtt: dict = {}
 
-    class BoomTransport:
-        def __enter__(self):
-            raise OSError("modbus unreachable")
+    class BoomClient:
+        def connect(self):
+            return False
 
-        def __exit__(self, *_args):
+        def close(self):
             return None
 
     class FakeMqtt:
@@ -912,8 +1216,56 @@ mqtt:
             mqtt["closed"] = True
 
     monkeypatch.setattr(
-        "rainbow_energy_publisher.cli.ModbusReader.tcp",
-        lambda **_kwargs: BoomTransport(),
+        "rainbow_energy_publisher.cli.ModbusTcpClient",
+        lambda **_kwargs: BoomClient(),
+    )
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.connect_mqtt_client",
+        lambda **_kwargs: FakeMqtt(),
+    )
+
+    assert main(["--config", str(config_path)]) == 2
+    assert "modbus error" in capsys.readouterr().err
+    assert mqtt["closed"] is True
+
+
+def test_main_reports_modbus_os_errors(monkeypatch, tmp_path, capsys):
+    """Exit non-zero when shared client setup raises OSError."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+interval: 1.0
+profile: sunsynk_8k_sg05lp1
+keys: [battery_soc]
+modbus:
+  tcp:
+    host: modbus-gateway.example
+mqtt:
+  host: mqtt.example
+  topic_prefix: rainbow/energy
+  device_id: inverter_1
+""",
+        encoding="utf-8",
+    )
+    mqtt: dict = {}
+
+    class BoomClient:
+        def connect(self):
+            raise OSError("modbus unreachable")
+
+        def close(self):
+            return None
+
+    class FakeMqtt:
+        def publish(self, *args, **kwargs):
+            return None
+
+        def close(self):
+            mqtt["closed"] = True
+
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.ModbusTcpClient",
+        lambda **_kwargs: BoomClient(),
     )
     monkeypatch.setattr(
         "rainbow_energy_publisher.cli.connect_mqtt_client",
@@ -941,16 +1293,17 @@ modbus:
 mqtt:
   host: mqtt.example
   topic_prefix: rainbow/energy
+  device_id: inverter_1
 """,
         encoding="utf-8",
     )
     loaded: dict = {}
 
-    class FakeTransport:
-        def __enter__(self):
-            return FakeReader()
+    class FakePymodbusClient:
+        def connect(self):
+            return True
 
-        def __exit__(self, *_args):
+        def close(self):
             return None
 
     def fake_load_profile(path):
@@ -959,8 +1312,12 @@ mqtt:
 
     monkeypatch.setattr("rainbow_energy_publisher.cli.load_profile", fake_load_profile)
     monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.ModbusTcpClient",
+        lambda **_kwargs: FakePymodbusClient(),
+    )
+    monkeypatch.setattr(
         "rainbow_energy_publisher.cli.ModbusReader.tcp",
-        lambda **_kwargs: FakeTransport(),
+        lambda **_kwargs: FakeReader(),
     )
     monkeypatch.setattr(
         "rainbow_energy_publisher.cli.connect_mqtt_client",
@@ -990,6 +1347,7 @@ modbus:
 mqtt:
   host: mqtt.example
   topic_prefix: rainbow/energy
+  device_id: inverter_1
 """,
         encoding="utf-8",
     )
@@ -1018,22 +1376,30 @@ modbus:
 mqtt:
   host: mqtt.example
   topic_prefix: rainbow/energy
+  device_id: inverter_1
 """,
         encoding="utf-8",
     )
     opened: dict = {}
 
-    class FakeTransport:
-        def __enter__(self):
-            return FakeReader()
+    class FakePymodbusClient:
+        def __init__(self, **kwargs):
+            opened["serial_kwargs"] = kwargs
 
-        def __exit__(self, *_args):
+        def connect(self):
+            return True
+
+        def close(self):
             return None
 
     def fake_serial(*, port, device_id=1, client=None):
-        opened.update(port=port, device_id=device_id)
-        return FakeTransport()
+        opened.update(port=port, device_id=device_id, client=client)
+        return FakeReader()
 
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.ModbusSerialClient",
+        FakePymodbusClient,
+    )
     monkeypatch.setattr("rainbow_energy_publisher.cli.ModbusReader.serial", fake_serial)
     monkeypatch.setattr(
         "rainbow_energy_publisher.cli.connect_mqtt_client",
@@ -1046,4 +1412,7 @@ mqtt:
     monkeypatch.setattr("rainbow_energy_publisher.cli.run_service", lambda **_kwargs: None)
 
     assert main(["--config", str(config_path)]) == 0
-    assert opened == {"port": "/dev/ttyUSB0", "device_id": 2}
+    assert opened["port"] == "/dev/ttyUSB0"
+    assert opened["device_id"] == 2
+    assert opened["client"] is not None
+    assert opened["serial_kwargs"]["port"] == "/dev/ttyUSB0"

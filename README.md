@@ -20,40 +20,57 @@ make run
 Stop with Ctrl-C.
 
 `config.yaml` is gitignored. Optional `log_level` defaults to `INFO`.
-`keys` is a list of measurement names, or `keys: "*"` (quoted) to poll
-every readable register from the profile. MQTT broker settings live under
-`mqtt:` (`host`, optional `port` defaulting to `1883`, `topic_prefix`, and
-optional `username` / `password`). Prefer `MQTT_USERNAME` /
-`MQTT_PASSWORD` env vars over putting secrets in YAML.
-Optional publish options: `retain` (default `true`), `device_id`,
-`ha_discovery` (default `false`), `discovery_prefix` (default
-`homeassistant`), and `accept_writes` (default `false`). Each poll publishes
-`topic_prefix/<key>` with the measurement value and still logs readings at
-INFO. When `ha_discovery` is true, retained Home Assistant MQTT sensor
-discovery configs are published once at startup (requires `device_id`).
-Sensors with unit `Wh` or `kWh` are advertised as energy counters
-(`state_class: total_increasing`, `device_class: energy`) for the HA
-Energy dashboard. Other numeric sensors use `state_class: measurement`
-and a `device_class` derived from unit when known (`W` power, `V`
-voltage, `A` current, `°C` temperature, `Hz` frequency, `%` battery).
-Readable `binary: true` registers are discovered as `binary_sensor`
-entities (`payload_on`/`payload_off` `true`/`false`). String, fault, and
-protocol registers are diagnostic sensors (`entity_category: diagnostic`).
-Registers with `options` are enum sensors (`device_class: enum`).
-When `accept_writes` is true, the service also polls every
-`access: write` register (same interval) so control state topics stay
-current, subscribes to `topic_prefix/<key>/set`, and applies payloads via
-Modbus write before each poll (payloads coerce like the client CLI:
-`true`/`false` → bool, otherwise int, float, or string). Each write
-publishes a result on `topic_prefix/set/response` (`Saved` or
-`Error: …`), including verify failures from the Modbus client. With both
-`ha_discovery` and `accept_writes` enabled (and `device_id` set), writable
-keys are also discovered as Home Assistant controls: `binary: true` →
-`switch`, `options` → `select`, `time`/`datetime` → `text` (with a fixed
-format `pattern`), other numerics → `number` (with profile `min`/`max`/
-`step` when set). The MQTT client reconnects automatically if the broker connection drops;
-tracked `/set` subscriptions and Home Assistant discovery are restored on
-reconnect.
+`interval` is the live poll cadence. Optional `background_interval`
+(default `30`) is used for profile registers marked
+`poll_group: background` (settings, identity, energy totals); omitted
+`poll_group` means live. `keys` is a list of measurement names, or
+`keys: "*"` (quoted) to poll every readable register from the profile.
+MQTT broker settings live under `mqtt:` (`host`, optional `port`
+defaulting to `1883`, `topic_prefix`, and optional `username` /
+`password`). Prefer `MQTT_USERNAME` / `MQTT_PASSWORD` env vars over
+putting secrets in YAML.
+
+For a single inverter, set `modbus.device_id` (default `1`) and
+`mqtt.device_id`. Topics are always `topic_prefix/<device_id>/<key>`
+(for example `rainbow/inverter_1/battery_soc`). For several inverters
+on one USB/TCP multi-drop bus, omit `modbus.device_id` / `mqtt.device_id`
+and list units under `inverters:` (each `id` + `device_id`). Topics
+become `topic_prefix/<id>/<key>`, HA discovery uses each `id` as
+device id, and the process opens one shared Modbus client and polls
+units sequentially.
+
+Optional publish options: `retain` (default `true`), `device_id`
+(required for the single-inverter form), `ha_discovery` (default
+`false`), `discovery_prefix` (default `homeassistant`), and
+`accept_writes` (default `false`). Each poll publishes
+`topic_prefix/<device_id>/<key>` with the measurement value and still
+logs readings at INFO. When `ha_discovery` is true, retained Home
+Assistant MQTT sensor discovery configs are published once at startup. Sensors with unit `Wh` or `kWh` are advertised as
+energy counters (`state_class: total_increasing`,
+`device_class: energy`) for the HA Energy dashboard. Other numeric
+sensors use `state_class: measurement` and a `device_class` derived
+from unit when known (`W` power, `V` voltage, `A` current, `°C`
+temperature, `Hz` frequency, `%` battery). Readable `binary: true`
+registers are discovered as `binary_sensor` entities
+(`payload_on`/`payload_off` `true`/`false`). String, fault, and
+protocol registers are diagnostic sensors
+(`entity_category: diagnostic`). Registers with `options` are enum
+sensors (`device_class: enum`). When `accept_writes` is true, the
+service also polls every `access: write` register so control state
+topics stay current, subscribes to `…/<key>/set`, and applies
+payloads via Modbus write before each poll (payloads coerce like the
+client CLI: `true`/`false` → bool, otherwise int, float, or string).
+Each write publishes a result on `…/set/response` (`Saved` or
+`Error: …`), including verify failures from the Modbus client, then
+rereads and publishes that key's state immediately so background
+settings do not wait for `background_interval`. With both
+`ha_discovery` and `accept_writes` enabled (and a device id set),
+writable keys are also discovered as Home Assistant controls:
+`binary: true` → `switch`, `options` → `select`, `time`/`datetime` →
+`text` (with a fixed format `pattern`), other numerics → `number`
+(with profile `min`/`max`/`step` when set). The MQTT client reconnects
+automatically if the broker connection drops; tracked `/set`
+subscriptions and Home Assistant discovery are restored on reconnect.
 
 All Make targets run through Docker:
 

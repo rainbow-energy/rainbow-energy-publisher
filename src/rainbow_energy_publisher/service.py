@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from time import monotonic as default_monotonic
 from time import sleep as default_sleep
 
 from rainbow_energy_modbus_client import Client, ClientError
@@ -23,6 +25,27 @@ from rainbow_energy_publisher.publisher import MeasurementPublisher
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class InverterBinding:
+    """One inverter's Modbus transport and MQTT publish context."""
+
+    id: str
+    reader: RegisterTransport
+    publisher: MeasurementPublisher | None = None
+    topic_prefix: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _InverterRuntime:
+    """Resolved clients and command queue for one inverter."""
+
+    binding: InverterBinding
+    client: Client
+    live_client: Client
+    background_client: Client | None
+    command_queue: CommandQueue | None
+
+
 def configure_logging(level: str = DEFAULT_LOG_LEVEL) -> None:
     """Configure root logging; *level* is a standard logging name (e.g. INFO)."""
     resolved = getattr(logging, level.upper(), logging.INFO)
@@ -38,11 +61,13 @@ def configure_logging(level: str = DEFAULT_LOG_LEVEL) -> None:
 
 def run_service(
     *,
-    reader: RegisterTransport,
     profile: DeviceProfile,
     keys: Sequence[str],
+    reader: RegisterTransport | None = None,
     interval: float = 1.0,
+    background_interval: float = 30.0,
     sleep: Callable[[float], None] = default_sleep,
+    monotonic: Callable[[], float] = default_monotonic,
     iterations: int | None = None,
     log_level: str = DEFAULT_LOG_LEVEL,
     publisher: MeasurementPublisher | None = None,
@@ -50,6 +75,7 @@ def run_service(
     accept_writes: bool = False,
     mqtt_client: MqttClient | None = None,
     topic_prefix: str | None = None,
+    inverters: Sequence[InverterBinding] | None = None,
 ) -> None:
     """Poll measurements until interrupted or iterations complete."""
     configure_logging(log_level)
@@ -63,40 +89,103 @@ def run_service(
     if resolved_keys is None:
         return
 
-    client = Client(reader, profile, keys=resolved_keys)
-    command_queue = _start_command_subscription(
-        profile=profile,
-        accept_writes=accept_writes,
-        mqtt_client=mqtt_client,
+    bindings = _resolve_bindings(
+        inverters=inverters,
+        reader=reader,
+        publisher=publisher,
         topic_prefix=topic_prefix,
     )
+    live_keys, background_keys = _partition_keys(profile, resolved_keys)
+    runtimes = tuple(
+        _build_runtime(
+            binding,
+            profile=profile,
+            resolved_keys=resolved_keys,
+            live_keys=live_keys,
+            background_keys=background_keys,
+            accept_writes=accept_writes,
+            mqtt_client=mqtt_client,
+        )
+        for binding in bindings
+    )
+
+    def publish_all_discovery() -> None:
+        for runtime in runtimes:
+            _publish_discovery_if_enabled(
+                runtime.binding.publisher,
+                profile,
+                resolved_keys,
+                accept_writes=accept_writes,
+            )
+
     if mqtt_client is not None:
         register_on_connect = getattr(mqtt_client, "on_connect", None)
         if callable(register_on_connect):
-            register_on_connect(
-                lambda: _publish_discovery_if_enabled(
-                    publisher,
-                    profile,
-                    resolved_keys,
-                    accept_writes=accept_writes,
-                )
-            )
-    # Initial publish; on_connect repeats this after broker reconnect.
-    _publish_discovery_if_enabled(
-        publisher,
-        profile,
-        resolved_keys,
-        accept_writes=accept_writes,
-    )
+            register_on_connect(publish_all_discovery)
+    publish_all_discovery()
     _run_poll_loop(
-        client,
-        publisher=publisher,
+        runtimes,
+        profile=profile,
         interval=interval,
+        background_interval=background_interval,
         sleep=sleep,
+        monotonic=monotonic,
         iterations=iterations,
-        command_queue=command_queue,
         mqtt_client=mqtt_client,
-        topic_prefix=topic_prefix,
+    )
+
+
+def _resolve_bindings(
+    *,
+    inverters: Sequence[InverterBinding] | None,
+    reader: RegisterTransport | None,
+    publisher: MeasurementPublisher | None,
+    topic_prefix: str | None,
+) -> tuple[InverterBinding, ...]:
+    """Return explicit inverter bindings or a single classic binding."""
+    if inverters is not None:
+        if not inverters:
+            raise ValueError("inverters must not be empty")
+        return tuple(inverters)
+    if reader is None:
+        raise ValueError("reader or inverters is required")
+    return (
+        InverterBinding(
+            id="inverter",
+            reader=reader,
+            publisher=publisher,
+            topic_prefix=topic_prefix,
+        ),
+    )
+
+
+def _build_runtime(
+    binding: InverterBinding,
+    *,
+    profile: DeviceProfile,
+    resolved_keys: Sequence[str],
+    live_keys: Sequence[str],
+    background_keys: Sequence[str],
+    accept_writes: bool,
+    mqtt_client: MqttClient | None,
+) -> _InverterRuntime:
+    """Build Modbus clients and optional command subscription for one inverter."""
+    background_client = (
+        Client(binding.reader, profile, keys=background_keys)
+        if background_keys
+        else None
+    )
+    return _InverterRuntime(
+        binding=binding,
+        client=Client(binding.reader, profile, keys=resolved_keys),
+        live_client=Client(binding.reader, profile, keys=live_keys),
+        background_client=background_client,
+        command_queue=_start_command_subscription(
+            profile=profile,
+            accept_writes=accept_writes,
+            mqtt_client=mqtt_client,
+            topic_prefix=binding.topic_prefix,
+        ),
     )
 
 
@@ -162,6 +251,29 @@ def _resolve_keys(
     return resolved
 
 
+def _partition_keys(
+    profile: DeviceProfile,
+    keys: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split keys into live and background poll groups.
+
+    When every key is background, treat them as live so the fast loop still
+    runs. Missing ``poll_group`` on older client builds counts as live.
+    """
+    registers = {register.key: register for register in profile.registers}
+    live: list[str] = []
+    background: list[str] = []
+    for key in keys:
+        group = getattr(registers[key], "poll_group", "live")
+        if group == "background":
+            background.append(key)
+        else:
+            live.append(key)
+    if not live:
+        return tuple(background), ()
+    return tuple(live), tuple(background)
+
+
 def _publish_discovery_if_enabled(
     publisher: MeasurementPublisher | None,
     profile: DeviceProfile,
@@ -206,42 +318,51 @@ def _publish_discovery_if_enabled(
 
 
 def _run_poll_loop(
-    client: Client,
+    runtimes: Sequence[_InverterRuntime],
     *,
-    publisher: MeasurementPublisher | None,
+    profile: DeviceProfile,
     interval: float,
+    background_interval: float,
     sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
     iterations: int | None,
-    command_queue: CommandQueue | None,
     mqtt_client: MqttClient | None = None,
-    topic_prefix: str | None = None,
 ) -> None:
-    """Run the client poll loop until interrupted or iterations complete."""
+    """Poll each inverter live every interval; background on a slower cadence."""
 
-    def sleep_between_polls(seconds: float) -> None:
-        sleep(seconds)
-        _apply_pending_writes(
-            client,
-            command_queue,
-            mqtt_client=mqtt_client,
-            topic_prefix=topic_prefix,
-        )
+    def poll_and_publish(runtime: _InverterRuntime, target: Client) -> None:
+        try:
+            measurements = target.poll(on_error=_on_poll_error)
+        except ClientError as error:
+            _on_poll_error(error)
+            return
+        _log_measurements(measurements, inverter_id=runtime.binding.id)
+        _publish_measurements(runtime.binding.publisher, measurements)
 
+    next_background = monotonic()
+    completed = 0
     try:
-        _apply_pending_writes(
-            client,
-            command_queue,
-            mqtt_client=mqtt_client,
-            topic_prefix=topic_prefix,
-        )
-        for measurements in client.run(
-            interval=interval,
-            sleep=sleep_between_polls if command_queue is not None else sleep,
-            iterations=iterations,
-            on_error=_on_poll_error,
-        ):
-            _log_measurements(measurements)
-            _publish_measurements(publisher, measurements)
+        while True:
+            background_due = monotonic() >= next_background
+            for runtime in runtimes:
+                _apply_pending_writes(
+                    runtime.client,
+                    runtime.command_queue,
+                    reader=runtime.binding.reader,
+                    profile=profile,
+                    publisher=runtime.binding.publisher,
+                    mqtt_client=mqtt_client,
+                    topic_prefix=runtime.binding.topic_prefix,
+                )
+                poll_and_publish(runtime, runtime.live_client)
+                if runtime.background_client is not None and background_due:
+                    poll_and_publish(runtime, runtime.background_client)
+            if background_due:
+                next_background = monotonic() + background_interval
+            completed += 1
+            if iterations is not None and completed >= iterations:
+                break
+            sleep(interval)
     except KeyboardInterrupt:
         return
 
@@ -250,6 +371,9 @@ def _apply_pending_writes(
     client: Client,
     command_queue: CommandQueue | None,
     *,
+    reader: RegisterTransport,
+    profile: DeviceProfile,
+    publisher: MeasurementPublisher | None = None,
     mqtt_client: MqttClient | None = None,
     topic_prefix: str | None = None,
 ) -> None:
@@ -271,6 +395,29 @@ def _apply_pending_writes(
             )
         else:
             _publish_write_response(mqtt_client, topic_prefix, "Saved")
+            _refresh_written_key(
+                reader,
+                profile,
+                key,
+                publisher=publisher,
+            )
+
+
+def _refresh_written_key(
+    reader: RegisterTransport,
+    profile: DeviceProfile,
+    key: str,
+    *,
+    publisher: MeasurementPublisher | None,
+) -> None:
+    """Reread one key after a write so MQTT state does not wait for poll_group."""
+    try:
+        measurements = Client(reader, profile, keys=(key,)).poll(on_error=_on_poll_error)
+    except ClientError as error:
+        _on_poll_error(error)
+        return
+    _log_measurements(measurements)
+    _publish_measurements(publisher, measurements)
 
 
 def _publish_write_response(
@@ -293,11 +440,17 @@ def _on_poll_error(error: ClientError) -> None:
     logger.error("poll failed: %s", error, exc_info=error)
 
 
-def _log_measurements(measurements: Sequence[Measurement]) -> None:
+def _log_measurements(
+    measurements: Sequence[Measurement],
+    *,
+    inverter_id: str | None = None,
+) -> None:
     """Log each measurement at INFO."""
+    prefix = f"{inverter_id} " if inverter_id else ""
     for measurement in measurements:
         logger.info(
-            "%s=%s %s",
+            "%s%s=%s %s",
+            prefix,
             measurement.key,
             measurement.value,
             measurement.unit,

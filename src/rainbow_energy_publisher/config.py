@@ -35,9 +35,19 @@ class ModbusUsbConfig:
 class ModbusConfig:
     """Modbus transport settings (exactly one of tcp or usb)."""
 
-    device_id: int
+    device_id: int | None
     tcp: ModbusTcpConfig | None
     usb: ModbusUsbConfig | None
+
+
+@dataclass(frozen=True, slots=True)
+class InverterConfig:
+    """One inverter on a shared Modbus transport."""
+
+    id: str
+    device_id: int
+    topic_prefix: str
+    ha_device_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +78,7 @@ class ServiceConfig:
     profile_path: Path | None
     modbus: ModbusConfig
     mqtt: MqttConfig
+    inverters: tuple[InverterConfig, ...]
     log_level: str
 
 
@@ -91,6 +102,16 @@ def load_config(path: Path) -> ServiceConfig:
         raise ConfigError("set exactly one of profile or profile_path")
 
     keys, all_keys = _parse_keys(root.get("keys"))
+    modbus, inverters_raw = _load_modbus_and_inverters(
+        root.get("modbus"),
+        root.get("inverters"),
+    )
+    mqtt = _load_mqtt(root.get("mqtt"), multi_inverter=bool(inverters_raw))
+    inverters = _resolve_inverters(
+        inverters_raw,
+        modbus_device_id=modbus.device_id,
+        mqtt=mqtt,
+    )
 
     return ServiceConfig(
         interval=_as_float(_require(root, "interval", "interval"), "interval"),
@@ -102,15 +123,19 @@ def load_config(path: Path) -> ServiceConfig:
         all_keys=all_keys,
         profile=profile,
         profile_path=Path(profile_path) if profile_path is not None else None,
-        modbus=_load_modbus(root.get("modbus")),
-        mqtt=_load_mqtt(root.get("mqtt")),
+        modbus=modbus,
+        mqtt=mqtt,
+        inverters=inverters,
         log_level=str(root.get("log_level", DEFAULT_LOG_LEVEL)).upper(),
     )
 
 
-def _load_modbus(raw: object) -> ModbusConfig:
-    """Parse the modbus section into ModbusConfig."""
-    modbus = _require_mapping(raw, "modbus")
+def _load_modbus_and_inverters(
+    modbus_raw: object,
+    inverters_raw: object,
+) -> tuple[ModbusConfig, list[dict[str, Any]] | None]:
+    """Parse modbus transport and optional inverters list with XOR device_id."""
+    modbus = _require_mapping(modbus_raw, "modbus")
     tcp_raw = modbus.get("tcp")
     usb_raw = modbus.get("usb")
     if (tcp_raw is None) == (usb_raw is None):
@@ -130,16 +155,93 @@ def _load_modbus(raw: object) -> ModbusConfig:
             port=str(_require(usb_mapping, "port", "modbus.usb.port")),
         )
 
-    return ModbusConfig(
-        device_id=_as_int(modbus.get("device_id", 1), "modbus.device_id"),
-        tcp=tcp,
-        usb=usb,
+    has_explicit_device_id = (
+        "device_id" in modbus and modbus.get("device_id") is not None
+    )
+    has_inverters = inverters_raw is not None
+    if has_inverters and has_explicit_device_id:
+        raise ConfigError("set exactly one of modbus.device_id or inverters")
+
+    parsed_inverters: list[dict[str, Any]] | None = None
+    device_id: int | None = None
+    if has_inverters:
+        if not isinstance(inverters_raw, list) or not inverters_raw:
+            raise ConfigError("inverters must be a non-empty list")
+        parsed_inverters = []
+        for index, item in enumerate(inverters_raw):
+            mapping = _require_mapping(item, f"inverters.{index}")
+            parsed_inverters.append(mapping)
+    else:
+        device_id = _as_int(modbus.get("device_id", 1), "modbus.device_id")
+
+    return (
+        ModbusConfig(device_id=device_id, tcp=tcp, usb=usb),
+        parsed_inverters,
     )
 
 
-def _load_mqtt(raw: object) -> MqttConfig:
+def _resolve_inverters(
+    inverters_raw: list[dict[str, Any]] | None,
+    *,
+    modbus_device_id: int | None,
+    mqtt: MqttConfig,
+) -> tuple[InverterConfig, ...]:
+    """Build inverter configs from the multi list or classic single fields."""
+    base_prefix = mqtt.topic_prefix.rstrip("/")
+    if inverters_raw is None:
+        assert modbus_device_id is not None
+        if not mqtt.device_id:
+            raise ConfigError("missing mqtt.device_id")
+        inverter_id = mqtt.device_id
+        return (
+            InverterConfig(
+                id=inverter_id,
+                device_id=modbus_device_id,
+                topic_prefix=f"{base_prefix}/{inverter_id}",
+                ha_device_id=inverter_id,
+            ),
+        )
+
+    inverters: list[InverterConfig] = []
+    seen_ids: set[str] = set()
+    seen_device_ids: set[int] = set()
+    for index, mapping in enumerate(inverters_raw):
+        inverter_id = str(_require(mapping, "id", f"inverters.{index}.id")).strip()
+        if not inverter_id:
+            raise ConfigError(f"missing inverters.{index}.id")
+        if inverter_id in seen_ids:
+            raise ConfigError(f"duplicate inverter id: {inverter_id}")
+        seen_ids.add(inverter_id)
+
+        device_id = _as_int(
+            _require(mapping, "device_id", f"inverters.{index}.device_id"),
+            f"inverters.{index}.device_id",
+        )
+        if not 1 <= device_id <= 247:
+            raise ConfigError(
+                f"inverters.{index}.device_id must be between 1 and 247"
+            )
+        if device_id in seen_device_ids:
+            raise ConfigError(f"duplicate inverter device_id: {device_id}")
+        seen_device_ids.add(device_id)
+
+        inverters.append(
+            InverterConfig(
+                id=inverter_id,
+                device_id=device_id,
+                topic_prefix=f"{base_prefix}/{inverter_id}",
+                ha_device_id=inverter_id,
+            )
+        )
+    return tuple(inverters)
+
+
+def _load_mqtt(raw: object, *, multi_inverter: bool) -> MqttConfig:
     """Parse the mqtt section into MqttConfig."""
     mqtt = _require_mapping(raw, "mqtt")
+    device_id_raw = mqtt.get("device_id")
+    if multi_inverter and device_id_raw is not None:
+        raise ConfigError("mqtt.device_id cannot be set when inverters is set")
     return MqttConfig(
         host=str(_require(mqtt, "host", "mqtt.host")),
         port=_as_int(mqtt.get("port", 1883), "mqtt.port"),
@@ -147,9 +249,7 @@ def _load_mqtt(raw: object) -> MqttConfig:
         username=_optional_secret("MQTT_USERNAME", mqtt.get("username")),
         password=_optional_secret("MQTT_PASSWORD", mqtt.get("password")),
         retain=bool(mqtt.get("retain", True)),
-        device_id=(
-            None if mqtt.get("device_id") is None else str(mqtt.get("device_id"))
-        ),
+        device_id=None if device_id_raw is None else str(device_id_raw),
         ha_discovery=bool(mqtt.get("ha_discovery", False)),
         discovery_prefix=str(mqtt.get("discovery_prefix", "homeassistant")),
         accept_writes=bool(mqtt.get("accept_writes", False)),

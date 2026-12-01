@@ -24,13 +24,21 @@ modbus:
     port: 502
   # usb:
   #   port: /dev/ttyUSB0
+# Or omit modbus.device_id and list multi-drop units on one bus:
+# inverters:
+#   - id: inverter_1
+#     device_id: 1
+#   - id: inverter_2
+#     device_id: 2
 
 mqtt:
   host: mqtt.example
   # port: 1883
-  topic_prefix: rainbow/energy
+  topic_prefix: rainbow
+  # Topics are always topic_prefix/<device_id>/<key> (or topic_prefix/<id>/<key>
+  # when using inverters:). Required for the single-inverter form:
+  device_id: inverter_1
   # retain: true
-  # device_id: inverter-1
   # ha_discovery: false
   # discovery_prefix: homeassistant
   # accept_writes: false

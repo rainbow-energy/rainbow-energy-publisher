@@ -141,6 +141,96 @@ def test_run_service_fetches_measurements_each_tick(caplog):
     assert "battery_soc=85.0 %" in caplog.text
 
 
+def test_run_service_polls_background_keys_on_slower_cadence(caplog):
+    """Poll live keys every interval; background keys only when due."""
+    reader = FakeReader(values=(85,))
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="battery_soc",
+                name="Battery SOC",
+                address=184,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="%",
+                access="read",
+                count=1,
+                poll_group="live",
+            ),
+            RegisterDefinition(
+                key="max_sell_power",
+                name="Max Sell Power",
+                address=245,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="W",
+                access="write",
+                count=1,
+                poll_group="background",
+            ),
+        ),
+    )
+    clock = {"now": 0.0}
+
+    with caplog.at_level(logging.INFO):
+        run_service(
+            reader=reader,
+            profile=profile,
+            keys=("battery_soc", "max_sell_power"),
+            interval=1.0,
+            background_interval=10.0,
+            sleep=lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
+            monotonic=lambda: clock["now"],
+            iterations=3,
+        )
+
+    # Live polled 3 times; background only on the first tick (then due at t=10).
+    assert reader.reads == 4
+    assert "battery_soc=85.0 %" in caplog.text
+    assert "max_sell_power=85.0 W" in caplog.text
+
+
+def test_run_service_treats_all_background_keys_as_live(caplog):
+    """When every key is background, poll them on the live interval."""
+    reader = FakeReader(values=(42,))
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="max_sell_power",
+                name="Max Sell Power",
+                address=245,
+                function="holding",
+                data_type="uint16",
+                scale=1.0,
+                unit="W",
+                access="write",
+                count=1,
+                poll_group="background",
+            ),
+        ),
+    )
+
+    with caplog.at_level(logging.INFO):
+        run_service(
+            reader=reader,
+            profile=profile,
+            keys=("max_sell_power",),
+            interval=0.5,
+            background_interval=30.0,
+            sleep=lambda _seconds: None,
+            iterations=2,
+        )
+
+    assert reader.reads == 2
+    assert "max_sell_power=42.0 W" in caplog.text
+
+
 def test_run_service_polls_write_keys_when_accept_writes(caplog):
     """When accept_writes is on, also poll access:write registers for state."""
     reader = FakeReader(values=(85,))
@@ -193,10 +283,82 @@ def test_run_service_writes_queued_mqtt_commands_before_poll():
 
     assert subscribed == ["rainbow/energy/+/set"]
     assert reader.writes == [(200, (42,))]
-    # Two poll batches plus one read-back for Client.write verify.
-    assert reader.reads == 3
+    # Two poll batches plus one read-back for Client.write verify, plus one
+    # post-write state reread used to publish the updated value.
+    assert reader.reads == 4
     assert sleeps == [0.5]
     assert published == [("rainbow/energy/set/response", "Saved")]
+
+
+def test_run_service_publishes_state_after_successful_write():
+    """Reread and publish a key's state immediately after an MQTT write."""
+    reader = FakeReader(values=(85,))
+    published: list[tuple[str, str]] = []
+
+    class FakeMqtt:
+        def subscribe(self, topic: str, callback) -> None:
+            callback("rainbow/energy/export_limit/set", "42")
+
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
+
+        def close(self) -> None:
+            return None
+
+    mqtt = FakeMqtt()
+    run_service(
+        reader=reader,
+        profile=_profile_with_write(),
+        keys=("battery_soc",),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        accept_writes=True,
+        mqtt_client=mqtt,
+        topic_prefix="rainbow/energy",
+        publisher=MeasurementPublisher(client=mqtt, topic_prefix="rainbow/energy"),
+    )
+
+    assert ("rainbow/energy/export_limit", "42.0") in published
+    assert ("rainbow/energy/set/response", "Saved") in published
+
+
+def test_run_service_logs_when_post_write_refresh_fails(caplog):
+    """Keep running when the post-write state reread fails."""
+
+    class RefreshFailReader(FakeReader):
+        def read_holding_registers(self, start_address: int, count: int) -> RegisterData:
+            self.reads += 1
+            # First read is Client.write verify; second is post-write refresh.
+            if start_address == 200 and self.reads >= 2:
+                raise RegisterReadError("refresh unavailable")
+            return super().read_holding_registers(start_address, count)
+
+    class FakeMqtt:
+        def subscribe(self, topic: str, callback) -> None:
+            callback("rainbow/energy/export_limit/set", "42")
+
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    with caplog.at_level(logging.ERROR):
+        run_service(
+            reader=RefreshFailReader(values=(85,)),
+            profile=_profile_with_write(),
+            keys=("battery_soc",),
+            interval=0.5,
+            sleep=lambda _seconds: None,
+            iterations=1,
+            accept_writes=True,
+            mqtt_client=FakeMqtt(),
+            topic_prefix="rainbow/energy",
+        )
+
+    assert "poll failed" in caplog.text
+    assert "refresh unavailable" in caplog.text
 
 
 def test_run_service_skips_command_subscribe_when_disabled():

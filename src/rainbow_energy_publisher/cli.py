@@ -128,6 +128,7 @@ def _run_with_modbus(
                 keys=config.keys,
                 all_keys=config.all_keys,
                 interval=config.interval,
+                background_interval=config.background_interval,
                 log_level=config.log_level,
                 publisher=publisher,
                 accept_writes=config.mqtt.accept_writes,

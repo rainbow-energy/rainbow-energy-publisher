@@ -61,6 +61,7 @@ class ServiceConfig:
     """Settings for the long-running Modbus poll service."""
 
     interval: float
+    background_interval: float
     keys: tuple[str, ...]
     all_keys: bool
     profile: str | None
@@ -93,6 +94,10 @@ def load_config(path: Path) -> ServiceConfig:
 
     return ServiceConfig(
         interval=_as_float(_require(root, "interval", "interval"), "interval"),
+        background_interval=_as_float(
+            root.get("background_interval", 30.0),
+            "background_interval",
+        ),
         keys=keys,
         all_keys=all_keys,
         profile=profile,

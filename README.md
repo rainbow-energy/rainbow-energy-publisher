@@ -20,11 +20,15 @@ make run
 Stop with Ctrl-C.
 
 `config.yaml` is gitignored. Optional `log_level` defaults to `INFO`.
-`keys` is a list of measurement names, or `keys: "*"` (quoted) to poll
-every readable register from the profile. MQTT broker settings live under
-`mqtt:` (`host`, optional `port` defaulting to `1883`, `topic_prefix`, and
-optional `username` / `password`). Prefer `MQTT_USERNAME` /
-`MQTT_PASSWORD` env vars over putting secrets in YAML.
+`interval` is the live poll cadence. Optional `background_interval`
+(default `30`) is used for profile registers marked
+`poll_group: background` (settings, identity, energy totals); omitted
+`poll_group` means live. `keys` is a list of measurement names, or
+`keys: "*"` (quoted) to poll every readable register from the profile.
+MQTT broker settings live under `mqtt:` (`host`, optional `port`
+defaulting to `1883`, `topic_prefix`, and optional `username` /
+`password`). Prefer `MQTT_USERNAME` / `MQTT_PASSWORD` env vars over
+putting secrets in YAML.
 Optional publish options: `retain` (default `true`), `device_id`,
 `ha_discovery` (default `false`), `discovery_prefix` (default
 `homeassistant`), and `accept_writes` (default `false`). Each poll publishes
@@ -41,12 +45,14 @@ entities (`payload_on`/`payload_off` `true`/`false`). String, fault, and
 protocol registers are diagnostic sensors (`entity_category: diagnostic`).
 Registers with `options` are enum sensors (`device_class: enum`).
 When `accept_writes` is true, the service also polls every
-`access: write` register (same interval) so control state topics stay
-current, subscribes to `topic_prefix/<key>/set`, and applies payloads via
+`access: write` register so control state topics stay current,
+subscribes to `topic_prefix/<key>/set`, and applies payloads via
 Modbus write before each poll (payloads coerce like the client CLI:
 `true`/`false` → bool, otherwise int, float, or string). Each write
 publishes a result on `topic_prefix/set/response` (`Saved` or
-`Error: …`), including verify failures from the Modbus client. With both
+`Error: …`), including verify failures from the Modbus client, then
+rereads and publishes that key's state immediately so background
+settings do not wait for `background_interval`. With both
 `ha_discovery` and `accept_writes` enabled (and `device_id` set), writable
 keys are also discovered as Home Assistant controls: `binary: true` →
 `switch`, `options` → `select`, `time`/`datetime` → `text` (with a fixed

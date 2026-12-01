@@ -73,6 +73,32 @@ def test_load_config_defaults_log_level_when_omitted():
     assert load_config(_EXAMPLE_CONFIG).log_level == "INFO"
 
 
+def test_load_config_defaults_background_interval_when_omitted():
+    """Use 30s for background polls when background_interval is omitted."""
+    assert load_config(_EXAMPLE_CONFIG).background_interval == 30.0
+
+
+def test_load_config_reads_background_interval(tmp_path: Path):
+    """Load an explicit background_interval from YAML."""
+    path = _write_config(
+        tmp_path,
+        """
+interval: 5.0
+background_interval: 60
+profile: sunsynk_8k_sg05lp1
+keys: [battery_soc]
+modbus:
+  tcp:
+    host: modbus-gateway.example
+mqtt:
+  host: mqtt.example
+  topic_prefix: rainbow/energy
+""",
+    )
+
+    assert load_config(path).background_interval == 60.0
+
+
 def test_load_config_accepts_keys_star_for_all_readable_registers(tmp_path: Path):
     """Treat keys: "*" as poll-all; leave keys empty until profile expansion."""
     path = _write_config(

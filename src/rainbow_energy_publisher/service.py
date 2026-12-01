@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from time import monotonic as default_monotonic
 from time import sleep as default_sleep
 
 from rainbow_energy_modbus_client import Client, ClientError
@@ -42,7 +43,9 @@ def run_service(
     profile: DeviceProfile,
     keys: Sequence[str],
     interval: float = 1.0,
+    background_interval: float = 30.0,
     sleep: Callable[[float], None] = default_sleep,
+    monotonic: Callable[[], float] = default_monotonic,
     iterations: int | None = None,
     log_level: str = DEFAULT_LOG_LEVEL,
     publisher: MeasurementPublisher | None = None,
@@ -63,7 +66,12 @@ def run_service(
     if resolved_keys is None:
         return
 
+    live_keys, background_keys = _partition_keys(profile, resolved_keys)
     client = Client(reader, profile, keys=resolved_keys)
+    live_client = Client(reader, profile, keys=live_keys)
+    background_client = (
+        Client(reader, profile, keys=background_keys) if background_keys else None
+    )
     command_queue = _start_command_subscription(
         profile=profile,
         accept_writes=accept_writes,
@@ -90,9 +98,15 @@ def run_service(
     )
     _run_poll_loop(
         client,
+        reader=reader,
+        profile=profile,
+        live_client=live_client,
+        background_client=background_client,
         publisher=publisher,
         interval=interval,
+        background_interval=background_interval,
         sleep=sleep,
+        monotonic=monotonic,
         iterations=iterations,
         command_queue=command_queue,
         mqtt_client=mqtt_client,
@@ -162,6 +176,29 @@ def _resolve_keys(
     return resolved
 
 
+def _partition_keys(
+    profile: DeviceProfile,
+    keys: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split keys into live and background poll groups.
+
+    When every key is background, treat them as live so the fast loop still
+    runs. Missing ``poll_group`` on older client builds counts as live.
+    """
+    registers = {register.key: register for register in profile.registers}
+    live: list[str] = []
+    background: list[str] = []
+    for key in keys:
+        group = getattr(registers[key], "poll_group", "live")
+        if group == "background":
+            background.append(key)
+        else:
+            live.append(key)
+    if not live:
+        return tuple(background), ()
+    return tuple(live), tuple(background)
+
+
 def _publish_discovery_if_enabled(
     publisher: MeasurementPublisher | None,
     profile: DeviceProfile,
@@ -208,40 +245,55 @@ def _publish_discovery_if_enabled(
 def _run_poll_loop(
     client: Client,
     *,
+    reader: RegisterTransport,
+    profile: DeviceProfile,
+    live_client: Client,
+    background_client: Client | None,
     publisher: MeasurementPublisher | None,
     interval: float,
+    background_interval: float,
     sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
     iterations: int | None,
     command_queue: CommandQueue | None,
     mqtt_client: MqttClient | None = None,
     topic_prefix: str | None = None,
 ) -> None:
-    """Run the client poll loop until interrupted or iterations complete."""
+    """Poll live keys every interval; background keys on a slower cadence."""
 
-    def sleep_between_polls(seconds: float) -> None:
-        sleep(seconds)
+    def apply_writes() -> None:
         _apply_pending_writes(
             client,
             command_queue,
+            reader=reader,
+            profile=profile,
+            publisher=publisher,
             mqtt_client=mqtt_client,
             topic_prefix=topic_prefix,
         )
 
+    def poll_and_publish(target: Client) -> None:
+        try:
+            measurements = target.poll(on_error=_on_poll_error)
+        except ClientError as error:
+            _on_poll_error(error)
+            return
+        _log_measurements(measurements)
+        _publish_measurements(publisher, measurements)
+
+    next_background = monotonic()
+    completed = 0
     try:
-        _apply_pending_writes(
-            client,
-            command_queue,
-            mqtt_client=mqtt_client,
-            topic_prefix=topic_prefix,
-        )
-        for measurements in client.run(
-            interval=interval,
-            sleep=sleep_between_polls if command_queue is not None else sleep,
-            iterations=iterations,
-            on_error=_on_poll_error,
-        ):
-            _log_measurements(measurements)
-            _publish_measurements(publisher, measurements)
+        while True:
+            apply_writes()
+            poll_and_publish(live_client)
+            if background_client is not None and monotonic() >= next_background:
+                poll_and_publish(background_client)
+                next_background = monotonic() + background_interval
+            completed += 1
+            if iterations is not None and completed >= iterations:
+                break
+            sleep(interval)
     except KeyboardInterrupt:
         return
 
@@ -250,6 +302,9 @@ def _apply_pending_writes(
     client: Client,
     command_queue: CommandQueue | None,
     *,
+    reader: RegisterTransport,
+    profile: DeviceProfile,
+    publisher: MeasurementPublisher | None = None,
     mqtt_client: MqttClient | None = None,
     topic_prefix: str | None = None,
 ) -> None:
@@ -271,6 +326,29 @@ def _apply_pending_writes(
             )
         else:
             _publish_write_response(mqtt_client, topic_prefix, "Saved")
+            _refresh_written_key(
+                reader,
+                profile,
+                key,
+                publisher=publisher,
+            )
+
+
+def _refresh_written_key(
+    reader: RegisterTransport,
+    profile: DeviceProfile,
+    key: str,
+    *,
+    publisher: MeasurementPublisher | None,
+) -> None:
+    """Reread one key after a write so MQTT state does not wait for poll_group."""
+    try:
+        measurements = Client(reader, profile, keys=(key,)).poll(on_error=_on_poll_error)
+    except ClientError as error:
+        _on_poll_error(error)
+        return
+    _log_measurements(measurements)
+    _publish_measurements(publisher, measurements)
 
 
 def _publish_write_response(

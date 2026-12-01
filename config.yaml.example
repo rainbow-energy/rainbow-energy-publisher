@@ -1,4 +1,6 @@
 interval: 5.0
+# Optional; slower cadence for poll_group: background registers (default 30s)
+# background_interval: 30
 # Optional; default is INFO (DEBUG, WARNING, ERROR, …)
 # log_level: DEBUG
 # Stem name under /profiles in the image:

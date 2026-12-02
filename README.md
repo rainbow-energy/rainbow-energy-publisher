@@ -40,8 +40,12 @@ device id, and the process opens one shared Modbus client and polls
 units sequentially. Profile registers marked `aggregate: sum` or
 `aggregate: mean` are also published under `topic_prefix/total/<key>`
 after each poll cycle (sum or mean across the inverters in this
-process), including a single-inverter mirror. With `ha_discovery`,
-those keys appear on a Home Assistant device id `total`.
+process), including a single-inverter mirror. Profile `site_totals`
+compose different keys under the same `total/` namespace (for example
+`sum(essential_power) + first(non_essential_power)` for site load
+without double-counting a shared CT; put the CT-owning inverter first
+in `inverters:`). With `ha_discovery`, those keys appear on a Home
+Assistant device id `total`.
 
 Optional publish options: `retain` (default `true`), `device_id`
 (required for the single-inverter form), `ha_discovery` (default

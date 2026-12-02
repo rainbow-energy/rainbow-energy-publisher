@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 
 from rainbow_energy_modbus_client.decode import Measurement
-from rainbow_energy_modbus_client.profiles import DeviceProfile, ProfileError, RegisterDefinition
+from rainbow_energy_modbus_client.profiles import (
+    DeviceProfile,
+    ProfileError,
+    RegisterDefinition,
+    SiteTotalDefinition,
+    SiteTotalSource,
+)
 from rainbow_energy_modbus_client.reader import (
     RegisterData,
     RegisterReadError,
@@ -18,6 +24,7 @@ from rainbow_energy_publisher.publisher import MeasurementPublisher
 from rainbow_energy_publisher.service import (
     InverterBinding,
     _collect_aggregate_values,
+    _publish_aggregated_totals,
     _publish_totals_discovery_if_enabled,
     _publish_write_response,
     configure_logging,
@@ -317,6 +324,113 @@ def test_run_service_publishes_aggregated_totals_across_inverters():
     assert ("rainbow/total/pv_power", "300.0") in published
 
 
+def test_run_service_publishes_profile_site_totals_across_inverters():
+    """Publish site_totals as sum/first compositions under totals topic_prefix."""
+
+    class AddressReader(FakeReader):
+        def __init__(self, by_address: dict[int, int]) -> None:
+            super().__init__()
+            self.by_address = by_address
+
+        def read_holding_registers(self, start_address: int, count: int) -> RegisterData:
+            self.reads += 1
+            return RegisterData(
+                device_id=1,
+                start_address=start_address,
+                values=tuple(
+                    self.by_address[start_address + offset] for offset in range(count)
+                ),
+            )
+
+    reader_one = AddressReader({500: 1000, 600: 400})
+    reader_two = AddressReader({500: 500, 600: 999})
+    published: list[tuple[str, str]] = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
+
+        def close(self) -> None:
+            return None
+
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="essential_power",
+                name="Essential Power",
+                address=500,
+                function="holding",
+                data_type="int16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+            ),
+            RegisterDefinition(
+                key="non_essential_power",
+                name="Non Essential Power",
+                address=600,
+                function="holding",
+                data_type="int16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+            ),
+        ),
+        site_totals=(
+            SiteTotalDefinition(
+                key="site_load_power",
+                name="Site Load Power",
+                unit="W",
+                sources=(
+                    SiteTotalSource(key="essential_power", aggregate="sum"),
+                    SiteTotalSource(key="non_essential_power", aggregate="first"),
+                ),
+            ),
+        ),
+    )
+    mqtt = FakeMqtt()
+    totals = MeasurementPublisher(
+        client=mqtt,
+        topic_prefix="rainbow/total",
+        device_id="total",
+    )
+    run_service(
+        profile=profile,
+        keys=("essential_power", "non_essential_power"),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        totals_publisher=totals,
+        inverters=(
+            InverterBinding(
+                id="inverter_1",
+                reader=reader_one,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_1",
+                ),
+                topic_prefix="rainbow/inverter_1",
+            ),
+            InverterBinding(
+                id="inverter_2",
+                reader=reader_two,
+                publisher=MeasurementPublisher(
+                    client=mqtt,
+                    topic_prefix="rainbow/inverter_2",
+                ),
+                topic_prefix="rainbow/inverter_2",
+            ),
+        ),
+    )
+
+    # sum(1000, 500) + first(400) = 1900; second inverter CT (999) ignored
+    assert ("rainbow/total/site_load_power", "1900.0") in published
+
+
 def test_run_service_publishes_totals_discovery_when_enabled():
     """Discover aggregate keys under the totals Home Assistant device."""
     published: list[str] = []
@@ -366,6 +480,139 @@ def test_run_service_publishes_totals_discovery_when_enabled():
     )
 
     assert "homeassistant/sensor/total/battery_soc/config" in published
+
+
+def test_run_service_publishes_site_totals_discovery_when_enabled():
+    """Discover profile site_totals under the totals Home Assistant device."""
+    published: list[str] = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append(topic)
+
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="essential_power",
+                name="Essential Power",
+                address=500,
+                function="holding",
+                data_type="int16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+            ),
+            RegisterDefinition(
+                key="non_essential_power",
+                name="Non Essential Power",
+                address=600,
+                function="holding",
+                data_type="int16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+            ),
+        ),
+        site_totals=(
+            SiteTotalDefinition(
+                key="site_load_power",
+                name="Site Load Power",
+                unit="W",
+                sources=(
+                    SiteTotalSource(key="essential_power", aggregate="sum"),
+                    SiteTotalSource(key="non_essential_power", aggregate="first"),
+                ),
+            ),
+        ),
+    )
+    mqtt = FakeMqtt()
+    run_service(
+        profile=profile,
+        keys=("essential_power", "non_essential_power"),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        reader=FakeReader(values=(100,)),
+        publisher=MeasurementPublisher(
+            client=mqtt,
+            topic_prefix="rainbow/inverter_1",
+            device_id="inverter_1",
+            ha_discovery=True,
+        ),
+        totals_publisher=MeasurementPublisher(
+            client=mqtt,
+            topic_prefix="rainbow/total",
+            device_id="total",
+            ha_discovery=True,
+        ),
+    )
+
+    assert "homeassistant/sensor/total/site_load_power/config" in published
+
+
+def test_publish_aggregated_totals_skips_incomplete_site_totals():
+    """Omit a site_total when any source key is missing from the cycle."""
+    published: list[tuple[str, str]] = []
+
+    class FakeMqtt:
+        def publish(self, topic: str, payload: str, *, retain: bool = False) -> None:
+            published.append((topic, payload))
+
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="essential_power",
+                name="Essential Power",
+                address=500,
+                function="holding",
+                data_type="int16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+            ),
+            RegisterDefinition(
+                key="non_essential_power",
+                name="Non Essential Power",
+                address=600,
+                function="holding",
+                data_type="int16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+            ),
+        ),
+        site_totals=(
+            SiteTotalDefinition(
+                key="site_load_power",
+                name="Site Load Power",
+                unit="W",
+                sources=(
+                    SiteTotalSource(key="essential_power", aggregate="sum"),
+                    SiteTotalSource(key="non_essential_power", aggregate="first"),
+                ),
+            ),
+        ),
+    )
+    _publish_aggregated_totals(
+        MeasurementPublisher(
+            client=FakeMqtt(),
+            topic_prefix="rainbow/total",
+            device_id="total",
+        ),
+        profile,
+        {register.key: register for register in profile.registers},
+        {"essential_power": [1000.0]},
+    )
+
+    assert published == []
 
 
 def test_collect_aggregate_values_skips_non_numeric_readings():

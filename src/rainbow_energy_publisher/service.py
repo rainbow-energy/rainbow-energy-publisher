@@ -483,11 +483,11 @@ def _collect_aggregate_values(
         collected.setdefault(measurement.key, []).append(float(measurement.value))
 
 
-def _rollup_source_values(aggregate: str, values: Sequence[float]) -> float:
-    """Reduce one site_total source's collected inverter values."""
-    if aggregate == "first":
+def _aggregate_values(mode: str, values: Sequence[float]) -> float:
+    """Apply a shared aggregate mode (sum, mean, or first) to inverter values."""
+    if mode == "first":
         return values[0]
-    if aggregate == "mean":
+    if mode == "mean":
         return sum(values) / len(values)
     return sum(values)
 
@@ -510,7 +510,7 @@ def _publish_aggregated_totals(
             Measurement(
                 key=key,
                 name=register.name,
-                value=_rollup_source_values(register.aggregate, values),
+                value=_aggregate_values(register.aggregate, values),
                 unit=register.unit,
             )
         )
@@ -520,7 +520,7 @@ def _publish_aggregated_totals(
             values = collected.get(source.key)
             if not values:
                 break
-            parts.append(_rollup_source_values(source.aggregate, values))
+            parts.append(_aggregate_values(source.aggregate, values))
         else:
             totals.append(
                 Measurement(

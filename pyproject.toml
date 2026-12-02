@@ -33,7 +33,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-rainbow-energy-modbus-client = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git", branch = "feat/nested-math-sources" }
+rainbow-energy-modbus-client = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git", rev = "ed0d356" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rainbow_energy_publisher"]

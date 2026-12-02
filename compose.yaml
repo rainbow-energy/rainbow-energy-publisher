@@ -1,0 +1,17 @@
+# Starter Compose deploy. Copy config.yaml.example → config.yaml first.
+# Docs: docs/deployment/docker-compose.md
+
+services:
+  publisher:
+    image: ghcr.io/rainbow-energy/rainbow-energy-publisher:latest
+    build: .
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    environment:
+      # Prefer env over yaml for credentials:
+      # MQTT_USERNAME: homeassistant
+      # MQTT_PASSWORD: change-me
+    restart: unless-stopped
+    # USB-RS485 (also set modbus.usb in config.yaml):
+    # devices:
+    #   - /dev/ttyUSB0:/dev/ttyUSB0

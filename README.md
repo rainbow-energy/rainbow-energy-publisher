@@ -26,4 +26,3 @@ site totals as well.
   — YAML register maps per device model. The publisher image bakes those
   maps into `/profiles`. Set `profile: <name>` to load
   `/profiles/<name>.yaml`, or `profile_path` for a custom file.
-

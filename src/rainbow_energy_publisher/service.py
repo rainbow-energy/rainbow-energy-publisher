@@ -14,7 +14,9 @@ from rainbow_energy_modbus_client.device import RegisterTransport
 from rainbow_energy_modbus_client.profiles import (
     DeviceProfile,
     RegisterDefinition,
+    SiteTotalDefinition,
     registers_with_aggregate,
+    site_total_source_keys,
 )
 
 from rainbow_energy_publisher.commands import (
@@ -285,6 +287,17 @@ def _partition_keys(
     return tuple(live), tuple(background)
 
 
+def _site_total_as_register(site_total: SiteTotalDefinition) -> RegisterDefinition:
+    """Adapt a site total into a register shape for Home Assistant discovery."""
+    return RegisterDefinition(
+        key=site_total.key,
+        name=site_total.name,
+        data_type="int16",
+        unit=site_total.unit,
+        access="read",
+    )
+
+
 def _publish_totals_discovery_if_enabled(
     publisher: MeasurementPublisher | None,
     profile: DeviceProfile,
@@ -296,16 +309,20 @@ def _publish_totals_discovery_if_enabled(
     if publisher.device_id is None:
         return
     selected = set(keys)
-    registers = tuple(
+    registers = list(
         register
         for register in registers_with_aggregate(profile)
         if register.key in selected
     )
+    for site_total in profile.site_totals:
+        source_keys = {source.key for source in site_total.sources}
+        if source_keys and source_keys <= selected:
+            registers.append(_site_total_as_register(site_total))
     if not registers:
         return
     try:
         publisher.publish_discovery(
-            registers,
+            tuple(registers),
             manufacturer=profile.manufacturer,
             model=profile.model,
         )
@@ -370,6 +387,7 @@ def _run_poll_loop(
 ) -> None:
     """Poll each inverter live every interval; background on a slower cadence."""
     registers_by_key = {register.key: register for register in profile.registers}
+    collect_keys = _collect_keys(profile)
 
     def poll_and_publish(
         runtime: _InverterRuntime,
@@ -385,7 +403,12 @@ def _run_poll_loop(
         _log_measurements(measurements, inverter_id=runtime.binding.id)
         _publish_measurements(runtime.binding.publisher, measurements)
         if collected is not None:
-            _collect_aggregate_values(measurements, registers_by_key, collected)
+            _collect_aggregate_values(
+                measurements,
+                registers_by_key,
+                collected,
+                collect_keys=collect_keys,
+            )
 
     next_background = monotonic()
     completed = 0
@@ -416,6 +439,7 @@ def _run_poll_loop(
                     )
             _publish_aggregated_totals(
                 totals_publisher,
+                profile,
                 registers_by_key,
                 cycle_values,
             )
@@ -429,16 +453,29 @@ def _run_poll_loop(
         return
 
 
+def _collect_keys(profile: DeviceProfile) -> frozenset[str]:
+    """Return keys collected for register aggregates and site_totals sources."""
+    return frozenset(
+        register.key for register in registers_with_aggregate(profile)
+    ) | frozenset(site_total_source_keys(profile))
+
+
 def _collect_aggregate_values(
     measurements: Sequence[Measurement],
     registers_by_key: dict[str, RegisterDefinition],
     collected: dict[str, list[float]],
+    *,
+    collect_keys: frozenset[str] | None = None,
 ) -> None:
-    """Accumulate numeric values for registers that declare an aggregate mode."""
+    """Accumulate numeric values for site rollup source keys."""
     for measurement in measurements:
-        register = registers_by_key.get(measurement.key)
-        if register is None or register.aggregate is None:
-            continue
+        if collect_keys is not None:
+            if measurement.key not in collect_keys:
+                continue
+        else:
+            register = registers_by_key.get(measurement.key)
+            if register is None or register.aggregate is None:
+                continue
         if isinstance(measurement.value, bool) or not isinstance(
             measurement.value, (int, float)
         ):
@@ -446,29 +483,53 @@ def _collect_aggregate_values(
         collected.setdefault(measurement.key, []).append(float(measurement.value))
 
 
+def _aggregate_values(mode: str, values: Sequence[float]) -> float:
+    """Apply a shared aggregate mode (sum, mean, or first) to inverter values."""
+    if mode == "first":
+        return values[0]
+    if mode == "mean":
+        return sum(values) / len(values)
+    return sum(values)
+
+
 def _publish_aggregated_totals(
     publisher: MeasurementPublisher | None,
+    profile: DeviceProfile,
     registers_by_key: dict[str, RegisterDefinition],
     collected: dict[str, list[float]],
 ) -> None:
-    """Publish site totals for collected aggregate keys."""
+    """Publish register aggregates and profile site_totals under total/."""
     if publisher is None or not collected:
         return
     totals: list[Measurement] = []
     for key, values in collected.items():
-        register = registers_by_key[key]
-        if register.aggregate == "mean":
-            value = sum(values) / len(values)
-        else:
-            value = sum(values)
+        register = registers_by_key.get(key)
+        if register is None or register.aggregate is None:
+            continue
         totals.append(
             Measurement(
                 key=key,
                 name=register.name,
-                value=value,
+                value=_aggregate_values(register.aggregate, values),
                 unit=register.unit,
             )
         )
+    for site_total in profile.site_totals:
+        parts: list[float] = []
+        for source in site_total.sources:
+            values = collected.get(source.key)
+            if not values:
+                break
+            parts.append(_aggregate_values(source.aggregate, values))
+        else:
+            totals.append(
+                Measurement(
+                    key=site_total.key,
+                    name=site_total.name,
+                    value=sum(parts),
+                    unit=site_total.unit,
+                )
+            )
     if totals:
         _publish_measurements(publisher, totals)
 

@@ -263,7 +263,7 @@ wheels = [
 [[package]]
 name = "rainbow-energy-modbus-client"
 version = "0.1.0"
-source = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git#14869bfa20c378f1ab2953677a1fef4faf2ad3cb" }
+source = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git?branch=feat%2Fnested-math-sources#3f718639f9e6a8118aaad71ba8721245cacf6001" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pymodbus", extra = ["serial"] },
@@ -291,7 +291,7 @@ dev = [
 requires-dist = [
     { name = "paho-mqtt", specifier = ">=2.1.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "rainbow-energy-modbus-client", git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git" },
+    { name = "rainbow-energy-modbus-client", git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git?branch=feat%2Fnested-math-sources" },
 ]
 
 [package.metadata.requires-dev]

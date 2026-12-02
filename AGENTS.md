@@ -17,8 +17,9 @@
 - Python dependencies and locking are managed with `uv`. The client package
   is pulled from git (see `[tool.uv.sources]` in `pyproject.toml`).
 - Lint, tests, and the service all run through Docker via the `Makefile`.
-  `make sync` / `make lint` / `make test` use the development image;
-  `make build` / `make run` use the Alpine production image.
+  `make sync` / `make lint` / `make test-unit` / `make test` use the
+  development image; `make build` / `make run` use the Alpine production
+  image.
 - CI is GitHub Actions (`.github/workflows/ci.yml`) with jobs `test`,
   `build`, and `publish-helm-chart`. Pushes to `main` publish the image
   and Helm chart to GHCR (`ghcr.io/<owner>/rainbow-energy-publisher`).
@@ -40,7 +41,7 @@
 - Use injected fake readers in unit tests; tests must not require Modbus
   hardware, a live inverter, or a real MQTT broker.
 - Aim for 100% code coverage; cover new code and close gaps shown by
-  `make test` (`--cov-report=term-missing`).
+  `make test-unit` (`--cov-report=term-missing`).
 - Prefer clear application errors while preserving underlying exceptions as
   causes.
 - Add concise docstrings to modules and public classes, functions, and
@@ -54,10 +55,18 @@
 
 - Keep docs in sync with behaviour changes in the same change set when
   practical.
-- Update [README.md](README.md) when install, run, Docker, or Make workflow
-  changes.
-- Update [config.yaml.example](config.yaml.example) when the config shape
-  changes (new keys, defaults, or transport options).
+- Update [README.md](README.md) when the high-level product or usage entry
+  points change.
+- Update [docs/CONFIGURATION.md](docs/CONFIGURATION.md) and
+  [config.yaml.example](config.yaml.example) when the config shape or MQTT
+  behaviour changes.
+- Update [docs/deployment/kubernetes.md](docs/deployment/kubernetes.md) or
+  [docs/deployment/docker-compose.md](docs/deployment/docker-compose.md)
+  when Helm or Compose deploy guidance changes.
+- Update [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) when Make, Docker, CI, or
+  release tagging changes.
+- Update [CONTRIBUTING.md](CONTRIBUTING.md) when process or PR expectations
+  change.
 - Do not leave docs describing removed or outdated behaviour.
 - Do not commit operator `config.yaml` (it is gitignored).
 
@@ -84,8 +93,8 @@
 
 - `make sync` — build the development Docker image (locked deps).
 - `make lint` — run Ruff in the development image.
-- `make test` — run the test suite in the development image.
-- `make check` — run lint and tests.
+- `make test-unit` — run pytest in the development image.
+- `make test` — run lint and unit tests.
 - `make build` — build the production Docker image.
 - `make run` — build and run the service with `config.yaml`.
 - `make shell` — open a shell in the production image with `config.yaml`.

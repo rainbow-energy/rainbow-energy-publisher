@@ -23,6 +23,7 @@ required.
 | `modbus` | yes | — | Shared Modbus transport (see below) |
 | `mqtt` | yes | — | MQTT broker and publish options (see below) |
 | `inverters` | XOR with `modbus.device_id` | — | Multi-drop units on the shared bus (see below) |
+| `otel` | no | off | OTLP metrics export (see below) |
 
 ## `modbus`
 
@@ -92,3 +93,21 @@ Prefer env vars for credentials over storing them in the YAML file.
 - With `accept_writes` (and discovery), writable keys become HA
   `switch` / `select` / `text` / `number` as appropriate. Writes are applied
   before each poll; verify failures surface on `…/set/response`.
+
+## `otel`
+
+Optional. When `enabled` is true, each poll also exports numeric
+measurements as an OpenTelemetry gauge over OTLP. MQTT publishing is
+unchanged. Bool, string, and enum values are skipped.
+
+| Key | Required | Default | Description |
+|-----|----------|---------|-------------|
+| `enabled` | no | `false` | Turn OTLP export on |
+| `endpoint` | when enabled | — | Collector URL (`http://host:4318`) or gRPC `host:4317` |
+| `protocol` | no | `http` | `http` or `grpc` |
+| `service_name` | no | `rainbow-energy-publisher` | OTel `service.name` |
+
+HTTP endpoints that omit `/v1/metrics` get that path appended. Attributes
+on `rainbow.inverter.measurement`: `key`, `unit`, `inverter_id`
+(`total` for site rollups), `manufacturer`, `model`. Point the collector
+at Influx, Prometheus, or anything else that accepts OTLP.

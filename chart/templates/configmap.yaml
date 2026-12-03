@@ -48,3 +48,12 @@ data:
       {{- with .Values.config.mqtt.device_id }}
       device_id: {{ . | quote }}
       {{- end }}
+    {{- with .Values.config.otel }}
+    {{- if .enabled }}
+    otel:
+      enabled: true
+      endpoint: {{ .endpoint | quote }}
+      protocol: {{ .protocol | quote }}
+      service_name: {{ .service_name | quote }}
+    {{- end }}
+    {{- end }}

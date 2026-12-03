@@ -46,3 +46,10 @@ mqtt:
   # Optional auth; MQTT_USERNAME / MQTT_PASSWORD env vars override these
   # username: homeassistant
   # password: change-me
+
+# Optional OpenTelemetry metrics (OTLP). MQTT stays on either way.
+# otel:
+#   enabled: true
+#   endpoint: http://alloy.example:4318
+#   protocol: http
+#   service_name: rainbow-energy-publisher

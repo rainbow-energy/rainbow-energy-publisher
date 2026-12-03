@@ -67,6 +67,15 @@ class MqttConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class OtelConfig:
+    """OpenTelemetry metrics export settings (OTLP)."""
+
+    endpoint: str
+    protocol: str
+    service_name: str
+
+
+@dataclass(frozen=True, slots=True)
 class ServiceConfig:
     """Settings for the long-running Modbus poll service."""
 
@@ -80,6 +89,7 @@ class ServiceConfig:
     mqtt: MqttConfig
     inverters: tuple[InverterConfig, ...]
     log_level: str
+    otel: OtelConfig | None
 
 
 def load_config(path: Path) -> ServiceConfig:
@@ -127,6 +137,7 @@ def load_config(path: Path) -> ServiceConfig:
         mqtt=mqtt,
         inverters=inverters,
         log_level=str(root.get("log_level", DEFAULT_LOG_LEVEL)).upper(),
+        otel=_load_otel(root.get("otel")),
     )
 
 
@@ -253,6 +264,24 @@ def _load_mqtt(raw: object, *, multi_inverter: bool) -> MqttConfig:
         ha_discovery=bool(mqtt.get("ha_discovery", False)),
         discovery_prefix=str(mqtt.get("discovery_prefix", "homeassistant")),
         accept_writes=bool(mqtt.get("accept_writes", False)),
+    )
+
+
+
+def _load_otel(raw: object) -> OtelConfig | None:
+    """Parse optional otel export settings; None when omitted or disabled."""
+    if raw is None:
+        return None
+    otel = _require_mapping(raw, "otel")
+    if not bool(otel.get("enabled", False)):
+        return None
+    protocol = str(otel.get("protocol", "http")).lower()
+    if protocol not in {"http", "grpc"}:
+        raise ConfigError("otel.protocol must be http or grpc")
+    return OtelConfig(
+        endpoint=str(_require(otel, "endpoint", "otel.endpoint")),
+        protocol=protocol,
+        service_name=str(otel.get("service_name", "rainbow-energy-publisher")),
     )
 
 

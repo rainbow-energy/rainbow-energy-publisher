@@ -27,6 +27,7 @@ from rainbow_energy_publisher.commands import (
 from rainbow_energy_publisher.config import DEFAULT_LOG_LEVEL
 from rainbow_energy_publisher.mqtt import MqttClient
 from rainbow_energy_publisher.publisher import MeasurementPublisher
+from rainbow_energy_publisher.telemetry import TelemetryExporter
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ def run_service(
     topic_prefix: str | None = None,
     inverters: Sequence[InverterBinding] | None = None,
     totals_publisher: MeasurementPublisher | None = None,
+    telemetry: TelemetryExporter | None = None,
 ) -> None:
     """Poll measurements until interrupted or iterations complete."""
     configure_logging(log_level)
@@ -145,6 +147,7 @@ def run_service(
         iterations=iterations,
         mqtt_client=mqtt_client,
         totals_publisher=totals_publisher,
+        telemetry=telemetry,
     )
 
 
@@ -384,6 +387,7 @@ def _run_poll_loop(
     iterations: int | None,
     mqtt_client: MqttClient | None = None,
     totals_publisher: MeasurementPublisher | None = None,
+    telemetry: TelemetryExporter | None = None,
 ) -> None:
     """Poll each inverter live every interval; background on a slower cadence."""
     registers_by_key = {register.key: register for register in profile.registers}
@@ -402,6 +406,13 @@ def _run_poll_loop(
             return
         _log_measurements(measurements, inverter_id=runtime.binding.id)
         _publish_measurements(runtime.binding.publisher, measurements)
+        _record_telemetry(
+            telemetry,
+            measurements,
+            inverter_id=runtime.binding.id,
+            manufacturer=profile.manufacturer,
+            model=profile.model,
+        )
         if collected is not None:
             _collect_aggregate_values(
                 measurements,
@@ -442,6 +453,7 @@ def _run_poll_loop(
                 profile,
                 registers_by_key,
                 cycle_values,
+                telemetry=telemetry,
             )
             if background_due:
                 next_background = monotonic() + background_interval
@@ -497,9 +509,13 @@ def _publish_aggregated_totals(
     profile: DeviceProfile,
     registers_by_key: dict[str, RegisterDefinition],
     collected: dict[str, list[float]],
+    *,
+    telemetry: TelemetryExporter | None = None,
 ) -> None:
     """Publish register aggregates and profile site_totals under total/."""
-    if publisher is None or not collected:
+    if not collected:
+        return
+    if publisher is None and telemetry is None:
         return
     totals: list[Measurement] = []
     for key, values in collected.items():
@@ -532,6 +548,13 @@ def _publish_aggregated_totals(
             )
     if totals:
         _publish_measurements(publisher, totals)
+        _record_telemetry(
+            telemetry,
+            totals,
+            inverter_id="total",
+            manufacturer=profile.manufacturer,
+            model=profile.model,
+        )
 
 
 def _apply_pending_writes(
@@ -622,6 +645,28 @@ def _log_measurements(
             measurement.value,
             measurement.unit,
         )
+
+
+def _record_telemetry(
+    telemetry: TelemetryExporter | None,
+    measurements: Sequence[Measurement],
+    *,
+    inverter_id: str,
+    manufacturer: str,
+    model: str,
+) -> None:
+    """Record measurements when telemetry is configured; keep polling on failure."""
+    if telemetry is None:
+        return
+    try:
+        telemetry.record(
+            measurements,
+            inverter_id=inverter_id,
+            manufacturer=manufacturer,
+            model=model,
+        )
+    except Exception as error:
+        logger.error("telemetry export failed: %s", error, exc_info=error)
 
 
 def _publish_measurements(

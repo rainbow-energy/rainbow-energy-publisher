@@ -19,6 +19,7 @@ from rainbow_energy_publisher.config import (
 from rainbow_energy_publisher.mqtt import MqttClient, connect_mqtt_client
 from rainbow_energy_publisher.publisher import MeasurementPublisher
 from rainbow_energy_publisher.service import InverterBinding, run_service
+from rainbow_energy_publisher.telemetry import build_telemetry
 
 PROFILE_DIR = Path("/profiles")
 
@@ -167,18 +168,24 @@ def _run_with_modbus(
             )
             for inverter in config.inverters
         )
-        run_service(
-            profile=profile,
-            keys=config.keys,
-            all_keys=config.all_keys,
-            interval=config.interval,
-            background_interval=config.background_interval,
-            log_level=config.log_level,
-            accept_writes=config.mqtt.accept_writes,
-            mqtt_client=mqtt_client,
-            inverters=bindings,
-            totals_publisher=_build_totals_publisher(config, mqtt_client),
-        )
+        telemetry = build_telemetry(config.otel) if config.otel is not None else None
+        try:
+            run_service(
+                profile=profile,
+                keys=config.keys,
+                all_keys=config.all_keys,
+                interval=config.interval,
+                background_interval=config.background_interval,
+                log_level=config.log_level,
+                accept_writes=config.mqtt.accept_writes,
+                mqtt_client=mqtt_client,
+                inverters=bindings,
+                totals_publisher=_build_totals_publisher(config, mqtt_client),
+                telemetry=telemetry,
+            )
+        finally:
+            if telemetry is not None:
+                telemetry.shutdown()
     except OSError as error:
         return _fail("modbus error", error)
     finally:

@@ -2,7 +2,8 @@
 
 A long-running service that reads an inverter over Modbus and publishes
 live measurements to MQTT — for Home Assistant and anything else that
-subscribes.
+subscribes — and can also export numeric readings as OpenTelemetry
+metrics over OTLP.
 
 Each poll cycle talks to the device, decodes named registers, and writes
 state topics (optionally with Home Assistant discovery and write-back

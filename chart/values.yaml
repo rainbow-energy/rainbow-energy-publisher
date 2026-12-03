@@ -44,6 +44,12 @@ config:
     discovery_prefix: homeassistant
     # MQTT /set command topics and HA control entities. Off by default.
     accept_writes: false
+  # Optional OTLP metrics. Leave enabled false to publish MQTT only.
+  otel:
+    enabled: false
+    endpoint: http://otel-collector.example:4318
+    protocol: http
+    service_name: rainbow-energy-publisher
 
 # MQTT credentials: prefer existingSecret, or set username/password here
 # (creates a Secret). Env vars MQTT_USERNAME / MQTT_PASSWORD override YAML.

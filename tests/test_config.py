@@ -624,3 +624,91 @@ def test_load_config_rejects_unreadable_file(tmp_path: Path):
 
     with pytest.raises(ConfigError, match="cannot read config"):
         load_config(path)
+
+
+def test_load_config_defaults_otel_disabled_when_omitted():
+    """Omit otel block → telemetry export stays off."""
+    config = load_config(_EXAMPLE_CONFIG)
+
+    assert config.otel is None
+
+
+def test_load_config_reads_otel_when_enabled(tmp_path: Path):
+    """Load OTLP endpoint and protocol when otel.enabled is true."""
+    path = _write_config(
+        tmp_path,
+        """
+interval: 5.0
+profile: sunsynk_8k_sg05lp1
+keys: [battery_soc]
+modbus:
+  tcp:
+    host: modbus-gateway.example
+mqtt:
+  host: mqtt.example
+  topic_prefix: rainbow
+  device_id: inverter_1
+otel:
+  enabled: true
+  endpoint: http://alloy.example:4318
+  protocol: http
+  service_name: rainbow-energy-publisher
+""",
+    )
+
+    config = load_config(path)
+
+    assert config.otel is not None
+    assert config.otel.endpoint == "http://alloy.example:4318"
+    assert config.otel.protocol == "http"
+    assert config.otel.service_name == "rainbow-energy-publisher"
+
+
+def test_load_config_rejects_unknown_otel_protocol(tmp_path: Path):
+    """Reject otel.protocol values other than http or grpc."""
+    path = _write_config(
+        tmp_path,
+        """
+interval: 5.0
+profile: sunsynk_8k_sg05lp1
+keys: [battery_soc]
+modbus:
+  tcp:
+    host: modbus-gateway.example
+mqtt:
+  host: mqtt.example
+  topic_prefix: rainbow
+  device_id: inverter_1
+otel:
+  enabled: true
+  endpoint: http://alloy.example:4318
+  protocol: udp
+""",
+    )
+
+    with pytest.raises(ConfigError, match="otel.protocol"):
+        load_config(path)
+
+
+def test_load_config_ignores_otel_when_disabled(tmp_path: Path):
+    """Treat otel.enabled false the same as omitting the block."""
+    path = _write_config(
+        tmp_path,
+        """
+interval: 5.0
+profile: sunsynk_8k_sg05lp1
+keys: [battery_soc]
+modbus:
+  tcp:
+    host: modbus-gateway.example
+mqtt:
+  host: mqtt.example
+  topic_prefix: rainbow
+  device_id: inverter_1
+otel:
+  enabled: false
+  endpoint: http://alloy.example:4318
+""",
+    )
+
+    assert load_config(path).otel is None

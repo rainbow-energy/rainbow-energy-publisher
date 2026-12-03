@@ -1916,3 +1916,166 @@ mqtt:
     assert opened["device_id"] == 2
     assert opened["client"] is not None
     assert opened["serial_kwargs"]["port"] == "/dev/ttyUSB0"
+
+
+class _RecordingTelemetry:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+        self.fail = False
+
+    def record(self, measurements, *, inverter_id, manufacturer, model):
+        if self.fail:
+            raise RuntimeError("otel down")
+        self.calls.append(
+            (inverter_id, tuple(measurement.key for measurement in measurements))
+        )
+
+    def shutdown(self) -> None:
+        return None
+
+
+def test_run_service_records_telemetry_for_inverter_readings():
+    """Forward numeric poll results to the telemetry sink."""
+    telemetry = _RecordingTelemetry()
+    run_service(
+        reader=FakeReader(values=(85,)),
+        profile=_profile(),
+        keys=("battery_soc",),
+        interval=0.5,
+        sleep=lambda _seconds: None,
+        iterations=1,
+        telemetry=telemetry,
+    )
+
+    assert telemetry.calls == [("inverter", ("battery_soc",))]
+
+
+def test_run_service_continues_when_telemetry_record_fails(caplog):
+    """A telemetry error must not stop the poll loop."""
+    telemetry = _RecordingTelemetry()
+    telemetry.fail = True
+    reader = FakeReader(values=(85,))
+
+    with caplog.at_level(logging.ERROR):
+        run_service(
+            reader=reader,
+            profile=_profile(),
+            keys=("battery_soc",),
+            interval=0.5,
+            sleep=lambda _seconds: None,
+            iterations=1,
+            telemetry=telemetry,
+        )
+
+    assert reader.reads == 1
+    assert "telemetry export failed" in caplog.text
+
+
+def test_publish_aggregated_totals_records_site_rollups():
+    """Tag site rollups with inverter_id total."""
+    telemetry = _RecordingTelemetry()
+    profile = DeviceProfile(
+        manufacturer="Example",
+        model="8K",
+        registers=(
+            RegisterDefinition(
+                key="pv_power",
+                name="PV Power",
+                address=186,
+                function="holding",
+                data_type="int16",
+                scale=1.0,
+                unit="W",
+                access="read",
+                count=1,
+                aggregate="sum",
+            ),
+        ),
+    )
+
+    _publish_aggregated_totals(
+        None,
+        profile,
+        {"pv_power": profile.registers[0]},
+        {"pv_power": [100.0, 50.0]},
+        telemetry=telemetry,
+    )
+
+    assert telemetry.calls == [("total", ("pv_power",))]
+
+
+def test_main_builds_telemetry_when_otel_enabled(monkeypatch, tmp_path):
+    """Construct and shut down an OTLP exporter when otel is enabled."""
+    shut_down: list[bool] = []
+
+    class FakeTelemetry:
+        def shutdown(self) -> None:
+            shut_down.append(True)
+
+    built: list[str] = []
+
+    def fake_build(config):
+        built.append(config.endpoint)
+        return FakeTelemetry()
+
+    monkeypatch.setattr("rainbow_energy_publisher.cli.build_telemetry", fake_build)
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.ModbusTcpClient",
+        type(
+            "Client",
+            (),
+            {
+                "__init__": lambda self, **kwargs: None,
+                "connect": lambda self: True,
+                "close": lambda self: None,
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.ModbusReader.tcp",
+        lambda **kwargs: FakeReader(),
+    )
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.connect_mqtt_client",
+        lambda **kwargs: type("Mqtt", (), {"close": lambda self: None})(),
+    )
+    monkeypatch.setattr("rainbow_energy_publisher.cli.run_service", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "rainbow_energy_publisher.cli.load_profile",
+        lambda path: _profile(),
+    )
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+interval: 1
+profile: sunsynk_8k_sg05lp1
+keys: [battery_soc]
+modbus:
+  tcp:
+    host: modbus-gateway.example
+mqtt:
+  host: mqtt.example
+  topic_prefix: rainbow
+  device_id: inverter_1
+otel:
+  enabled: true
+  endpoint: http://alloy.example:4318
+""",
+        encoding="utf-8",
+    )
+
+    assert main(["--config", str(config_path)]) == 0
+    assert built == ["http://alloy.example:4318"]
+    assert shut_down == [True]
+
+
+def test_publish_aggregated_totals_skips_when_nothing_consumes_them():
+    """Do nothing when totals have neither MQTT nor telemetry."""
+    profile = _profile()
+    _publish_aggregated_totals(
+        None,
+        profile,
+        {"battery_soc": profile.registers[0]},
+        {"battery_soc": [1.0]},
+    )

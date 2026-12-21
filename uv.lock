@@ -626,7 +626,7 @@ wheels = [
 [[package]]
 name = "rainbow-energy-modbus-client"
 version = "0.1.0"
-source = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git?rev=ed0d356#ed0d3563ffd8f70596880eb5a6118c8247091396" }
+source = { git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git?rev=5947e7a#5947e7af3f6f388d227b0e2af5b918a91af4bfac" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pymodbus", extra = ["serial"] },
@@ -660,7 +660,7 @@ requires-dist = [
     { name = "opentelemetry-sdk", specifier = ">=1.27" },
     { name = "paho-mqtt", specifier = ">=2.1.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "rainbow-energy-modbus-client", git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git?rev=ed0d356" },
+    { name = "rainbow-energy-modbus-client", git = "https://github.com/rainbow-energy/rainbow-energy-modbus-client.git?rev=5947e7a" },
 ]
 
 [package.metadata.requires-dev]

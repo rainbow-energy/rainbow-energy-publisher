@@ -91,7 +91,7 @@ Prefer env vars for credentials over storing them in the YAML file.
   `W`/`V`/`A`/… measurement; `binary` → `binary_sensor`; `options` → enum;
   string/fault/protocol → diagnostic).
 - With `accept_writes` (and discovery), writable keys become HA
-  `switch` / `select` / `text` / `number` as appropriate. Writes are applied
+  `switch` / `select` / `time` / `text` / `number` as appropriate. Writes are applied
   before each poll; verify failures surface on `…/set/response`.
 
 ## `otel`

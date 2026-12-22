@@ -472,8 +472,8 @@ def test_control_discovery_config_uses_profile_number_bounds():
     assert payload["step"] == 1
 
 
-def test_control_discovery_config_maps_time_to_text():
-    """Map writable time registers to Home Assistant text entities."""
+def test_control_discovery_config_maps_time_to_time():
+    """Map writable time registers to Home Assistant native time entities."""
     component, payload = control_discovery_config(
         _write_register(key="prog1_time", name="Prog1 Time", data_type="time", unit=""),
         topic_prefix="rainbow/energy",
@@ -482,10 +482,10 @@ def test_control_discovery_config_maps_time_to_text():
         model="8K",
     )
 
-    assert component == "text"
+    assert component == "time"
     assert payload["command_topic"] == "rainbow/energy/prog1_time/set"
     assert payload["state_topic"] == "rainbow/energy/prog1_time"
-    assert payload["pattern"] == r"^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$"
+    assert "pattern" not in payload
     assert "mode" not in payload
 
 
@@ -583,7 +583,7 @@ def test_publish_control_discovery_writes_ha_configs():
         "homeassistant/switch/inverter-1/grid_charge_enabled/config",
         "homeassistant/number/inverter-1/export_limit/config",
         "homeassistant/select/inverter-1/aux_port_usage/config",
-        "homeassistant/text/inverter-1/prog1_time/config",
+        "homeassistant/time/inverter-1/prog1_time/config",
         "homeassistant/text/inverter-1/date_time/config",
     ]
     assert all(retain for _topic, _payload, retain in client.published)

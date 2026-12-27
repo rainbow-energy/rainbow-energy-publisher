@@ -48,6 +48,16 @@ For `config.modbus.usb`, the chart mounts the host device (`hostPath`
 `CharDevice`). Pin the pod with `nodeSelector` so it lands on the node that
 has the adapter. `usb.privileged` defaults to `true`.
 
+The container still runs as the image's non-root user. If the host serial device
+is restricted to a group, set `usb.supplementalGroups` to that group's numeric ID.
+For example, Debian serial devices usually belong to `dialout` (20):
+
+```yaml
+usb:
+  supplementalGroups:
+    - 20
+```
+
 ## Lint
 
 ```bash

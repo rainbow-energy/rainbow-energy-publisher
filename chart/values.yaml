@@ -62,6 +62,8 @@ mqtt:
 # Privileged is usually required for serial USB access.
 usb:
   privileged: true
+  # Host group IDs that own the serial device, e.g. [20] for dialout on Debian.
+  supplementalGroups: []
 
 # Restart pods when mounted ConfigMaps/Secrets change (requires Stakater Reloader).
 reloader:

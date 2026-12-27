@@ -18,6 +18,11 @@ spec:
       labels:
         {{- include "rainbow-energy-publisher.selectorLabels" . | nindent 8 }}
     spec:
+      {{- if and .Values.config.modbus.usb .Values.usb.supplementalGroups }}
+      securityContext:
+        supplementalGroups:
+          {{- toYaml .Values.usb.supplementalGroups | nindent 10 }}
+      {{- end }}
       containers:
         - name: publisher
           image: {{ include "rainbow-energy-publisher.image" . | quote }}

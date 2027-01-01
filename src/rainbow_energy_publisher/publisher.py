@@ -24,15 +24,21 @@ _UNIT_DEVICE_CLASSES = {
     "A": "current",
     "°C": "temperature",
     "Hz": "frequency",
-    "%": "battery",
     "Wh": "energy",
     "kWh": "energy",
 }
 
+# Percent is used for both battery SOC and load percentage.
+_BATTERY_SENSOR_KEYS = {"battery_soc"}
 
-def _sensor_class_fields(unit: str) -> dict[str, str]:
-    """Return HA state_class / device_class fields for a sensor unit."""
-    device_class = _UNIT_DEVICE_CLASSES.get(unit)
+
+def _sensor_class_fields(register: RegisterDefinition) -> dict[str, str]:
+    """Return HA state_class / device_class fields for a numeric sensor."""
+    device_class = (
+        "battery"
+        if register.key in _BATTERY_SENSOR_KEYS
+        else _UNIT_DEVICE_CLASSES.get(register.unit)
+    )
     fields = {
         "state_class": (
             "total_increasing" if device_class == "energy" else "measurement"
@@ -137,7 +143,7 @@ def _numeric_sensor_discovery(
         {
             **base,
             "unit_of_measurement": register.unit,
-            **_sensor_class_fields(register.unit),
+            **_sensor_class_fields(register),
         },
     )
 

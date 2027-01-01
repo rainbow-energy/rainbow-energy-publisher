@@ -139,6 +139,34 @@ def test_publish_discovery_writes_ha_sensor_config():
     }
 
 
+def test_publish_discovery_does_not_mark_load_percentage_as_battery():
+    """Keep inverter load percentage from using the battery device class."""
+    client = FakeMqttClient()
+    publisher = MeasurementPublisher(
+        client=client,
+        topic_prefix="rainbow/energy",
+        device_id="inverter-1",
+    )
+
+    publisher.publish_discovery(
+        (
+            _read_register(
+                key="load_percentage",
+                name="Load Percentage",
+                unit="%",
+                data_type="math",
+            ),
+        ),
+        manufacturer="Sunsynk",
+        model="8K",
+    )
+
+    payload = json.loads(client.published[0][1])
+    assert payload["unit_of_measurement"] == "%"
+    assert payload["state_class"] == "measurement"
+    assert "device_class" not in payload
+
+
 def test_publish_discovery_maps_units_to_device_class():
     """Set Home Assistant device_class from common measurement units."""
     client = FakeMqttClient()
